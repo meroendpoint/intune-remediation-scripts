@@ -6,16 +6,37 @@ Each script goes with a write-up in our [Notes from the field](https://meroendpo
 
 ## Scripts
 
-| Script | What it does | Write-up |
+### Win32 apps
+
+Install, uninstall and detection scripts to wrap as an Intune Win32 app.
+
+| Folder | What it does | Guide |
 | --- | --- | --- |
-| `Detect-EolDotNetRuntimes.ps1` | Detects end-of-life .NET runtimes in the registry and in the `dotnet\shared` folders | [Why end-of-life .NET runtimes keep coming back](https://meroendpoint.com/notes/remove-end-of-life-dotnet-runtimes-intune) |
-| `Remove-EolDotNetFolders.ps1` | Removes end-of-life version folders left under `dotnet\shared` after the uninstall | Same write-up |
-| [`Replace-NodeJs`](Replace-NodeJs) folder | Full Intune app for Node.js: install (remove every version, then install the MSI in the folder), uninstall, and detection for a version equal to or greater than the one you set | [How to use it](Replace-NodeJs/README.md) |
+| [Replace-NodeJs](Win32-Apps/Replace-NodeJs) | Removes every installed version of Node.js, installs the MSI in the folder, and detects a version equal to or greater than the one you set. Easy to reuse for other MSI apps | [How to use it](Win32-Apps/Replace-NodeJs/README.md) |
+| [EndOfLife-DotNet](Win32-Apps/EndOfLife-DotNet) | Detects end-of-life .NET runtimes and removes the version folders left under `dotnet\shared` | [Why end-of-life .NET runtimes keep coming back](https://meroendpoint.com/notes/remove-end-of-life-dotnet-runtimes-intune) |
+
+### Proactive remediations
+
+Detection and remediation pairs for Intune Remediations.
+
+| Folder | What it does | Guide |
+| --- | --- | --- |
+| [Remove-PerUserApps](Proactive-Remediations/Remove-PerUserApps) | Finds and removes per-user installs of Zoom and Firefox from every user profile. Add a line to cover another app | [How to use it](Proactive-Remediations/Remove-PerUserApps/README.md) |
+
+## One pattern for every script
+
+Every script here is laid out the same way, so you can read and reuse any of them quickly:
+
+1. A header saying what the script does.
+2. A **Settings** block. This is the only part you change.
+3. A **Script** block that does the work.
+
+Names follow the job: `Detect-` checks, `Remove-` removes, `Replace-` removes then installs.
 
 ## Before you use them
 
 - Test on a pilot group first. Your list of versions will differ from ours.
-- Check which line-of-business apps still need an old runtime before you remove it.
+- Check what still needs the old version before you remove it.
 - Provided as-is, with no warranty.
 
 ## Need something deeper?
