@@ -11,10 +11,11 @@
     Version:        1.0
 #>
 
-$eol = '(2\.1|3\.1|5\.0|6\.0|7\.0)\.\d+'
+# ---- Settings ----
+$EolVersions = '(2\.1|3\.1|5\.0|6\.0|7\.0)\.\d+'   # end-of-life versions
 
-foreach ($root in $env:ProgramFiles, ${env:ProgramFiles(x86)}) {
-    Get-ChildItem "$root\dotnet\shared\*\*" -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match "^$eol" } |
-        Remove-Item -Recurse -Force
-}
+# ---- Script ----
+# Remove the version folders the scanner reads
+Get-Item "C:\Program Files*\dotnet\shared\*\*" -ErrorAction SilentlyContinue |
+    Where-Object Name -match "^$EolVersions" |
+    Remove-Item -Recurse -Force
