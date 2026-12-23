@@ -35,11 +35,11 @@ When a new Node.js version comes out, swap the MSI and raise `$MinVersion` in th
 
 ## Reuse them for another app
 
-Change the settings at the top of each script, and the process name on the `Stop-Process` line:
+Change the Settings block at the top of each script, and the process name on the `Stop-Process` line:
 
 ```powershell
-$Remove  = '^Node\.js$'   # installed app to remove (name shown in Installed apps)
-$Install = '*.msi'        # installer in this folder (or a full name, e.g. node-v24.msi)
+$App       = '^Node\.js$'   # installed app to remove (name shown in Installed apps)
+$Installer = '*.msi'        # installer in this folder (or a full name, e.g. node-v24.msi)
 ```
 
 The app name is a pattern. `^` means the name starts here, `$` means it ends here, and `\.` is a real dot. So `'^Node\.js$'` matches exactly "Node.js". For an app with the version in its name, drop the `$`, for example `'^7-Zip'`.

@@ -11,9 +11,12 @@
     Version:        1.0
 #>
 
+# ---- Settings ----
 $App        = '^Node\.js$'   # installed app to check (name shown in Installed apps)
 $MinVersion = '24.0.0'       # detected when equal to or greater than this
 
+# ---- Script ----
+# Find the lowest installed version
 $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 $lowest = Get-ItemProperty $keys -ErrorAction SilentlyContinue |
