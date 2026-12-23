@@ -10,7 +10,7 @@ Each script goes with a write-up in our [Notes from the field](https://meroendpo
 | --- | --- | --- |
 | `Detect-EolDotNetRuntimes.ps1` | Detects end-of-life .NET runtimes in the registry and in the `dotnet\shared` folders | [Why end-of-life .NET runtimes keep coming back](https://meroendpoint.com/notes/remove-end-of-life-dotnet-runtimes-intune) |
 | `Remove-EolDotNetFolders.ps1` | Removes end-of-life version folders left under `dotnet\shared` after the uninstall | Same write-up |
-| [`Replace-NodeJs.ps1`](Replace-NodeJs) | Removes every installed version of Node.js, then installs the MSI in the same folder. Easy to reuse for other MSI apps | [How to use it](Replace-NodeJs/README.md) |
+| [`Replace-NodeJs`](Replace-NodeJs) folder | Full Intune app for Node.js: install (remove every version, then install the MSI in the folder), uninstall, and detection for a version equal to or greater than the one you set | [How to use it](Replace-NodeJs/README.md) |
 
 ## Before you use them
 
