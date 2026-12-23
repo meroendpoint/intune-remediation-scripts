@@ -1,44 +1,53 @@
-# Replace-NodeJs.ps1
+# Replace Node.js with Intune
 
-Removes every installed version of Node.js from a Windows device, then installs the MSI that sits in the same folder as the script. Built for a Microsoft Intune Win32 app, and easy to reuse for other MSI-based apps.
+Three short PowerShell scripts that make a complete Microsoft Intune Win32 app: install, uninstall and detection. Easy to reuse for other MSI-based apps.
 
-## What it does
+| Script | Job |
+| --- | --- |
+| `Replace-NodeJs.ps1` | **Install.** Removes every installed version of Node.js, then installs the MSI in the same folder |
+| `Remove-NodeJs.ps1` | **Uninstall.** Removes every installed version of Node.js |
+| `Detect-NodeJs.ps1` | **Detection.** Detected when Node.js is installed at a version equal to or greater than the one you set |
 
-1. Closes any running `node` process.
-2. Finds every Node.js install in the registry (64-bit and 32-bit) and removes it silently.
-3. Installs the `.msi` file in the script's folder and returns its exit code to Intune.
-
-## How to use it with Intune
+## How to use them with Intune
 
 1. Download the Node.js Windows MSI you want from [nodejs.org](https://nodejs.org/en/download).
-2. Put the MSI and `Replace-NodeJs.ps1` in one folder. Keep only one MSI in it.
-3. Wrap the folder with the [Microsoft Win32 Content Prep Tool](https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool).
-4. Create a Win32 app in Intune with these settings:
+2. Put the MSI, `Replace-NodeJs.ps1` and `Remove-NodeJs.ps1` in one folder. Keep only one MSI in it.
+3. Open `Detect-NodeJs.ps1` and set `$MinVersion` to the version of your MSI, for example `'24.0.0'`.
+4. Wrap the folder with the [Microsoft Win32 Content Prep Tool](https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool).
+5. Create a Win32 app in Intune with these settings:
 
 | Setting | Value |
 | --- | --- |
 | Install command | `powershell.exe -ExecutionPolicy Bypass -File .\Replace-NodeJs.ps1` |
-| Uninstall command | `msiexec /x "node-vXX.X.X-x64.msi" /qn /norestart` (use your MSI's file name) |
+| Uninstall command | `powershell.exe -ExecutionPolicy Bypass -File .\Remove-NodeJs.ps1` |
 | Install behaviour | System |
-| Detection rule | File `C:\Program Files\nodejs\node.exe`, version greater than or equal to the version you packaged |
+| Detection rule | Use a custom detection script: `Detect-NodeJs.ps1`. Run script as 32-bit process: No |
 
-When a new Node.js version comes out, swap the MSI and raise the version in the detection rule. The script does not change.
+When a new Node.js version comes out, swap the MSI and raise `$MinVersion` in the detection script. The install and uninstall scripts do not change.
 
-## Reuse it for another app
+## How detection works
 
-Change the two settings at the top, and the process name on the `Stop-Process` line:
+`Detect-NodeJs.ps1` reads the installed version from the registry and compares it with `$MinVersion`.
+
+- Equal to or greater: it writes `Detected <version>` and exits 0, which Intune reads as installed.
+- Lower, or not installed: it exits 1, so Intune runs the install.
+- If an old copy is still installed next to a new one, it is not detected until the old copy is gone.
+
+## Reuse them for another app
+
+Change the settings at the top of each script, and the process name on the `Stop-Process` line:
 
 ```powershell
 $Remove  = '^Node\.js$'   # installed app to remove (name shown in Installed apps)
 $Install = '*.msi'        # installer in this folder (or a full name, e.g. node-v24.msi)
 ```
 
-`$Remove` is a pattern. `^` means the name starts here, `$` means it ends here, and `\.` is a real dot. So `'^Node\.js$'` matches exactly "Node.js". For an app with the version in its name, drop the `$`, for example `'^7-Zip'`.
+The app name is a pattern. `^` means the name starts here, `$` means it ends here, and `\.` is a real dot. So `'^Node\.js$'` matches exactly "Node.js". For an app with the version in its name, drop the `$`, for example `'^7-Zip'`.
 
 ## Good to know
 
-- It closes running `node` processes, so anything mid-build on the device is stopped.
-- It only removes MSI installs. Per-user copies installed through nvm or similar are left alone.
+- Install and uninstall close running `node` processes, so anything mid-build on the device is stopped.
+- Only MSI installs are covered. Per-user copies installed through nvm or similar are left alone.
 - Exit code 0 is success. 3010 means success, restart needed.
 - Test on a pilot group before a wide rollout. Provided as-is, with no warranty.
 
