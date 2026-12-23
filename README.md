@@ -21,7 +21,8 @@ Detection and remediation pairs for Intune Remediations.
 
 | Folder | What it does | Guide |
 | --- | --- | --- |
-| [Remove-PerUserApps](Proactive-Remediations/Remove-PerUserApps) | Finds and removes per-user installs of Zoom and Firefox from every user profile. Add a line to cover another app | [How to use it](Proactive-Remediations/Remove-PerUserApps/README.md) |
+| [Remove-ZoomPerUser](Proactive-Remediations/Remove-ZoomPerUser) | Finds and removes per-user installs of Zoom from every user profile | [How to use it](Proactive-Remediations/Remove-ZoomPerUser/README.md) |
+| [Remove-FirefoxPerUser](Proactive-Remediations/Remove-FirefoxPerUser) | Finds and removes per-user installs of Firefox from every user profile | [How to use it](Proactive-Remediations/Remove-FirefoxPerUser/README.md) |
 
 ## One pattern for every script
 
