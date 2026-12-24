@@ -22,6 +22,7 @@ Detection and remediation pairs for Intune Remediations.
 | Folder | What it does | Guide |
 | --- | --- | --- |
 | [Remove-PythonPerUser](Proactive-Remediations/Remove-PythonPerUser) | Finds and removes per-user installs of Python 3 from every user profile | [How to use it](Proactive-Remediations/Remove-PythonPerUser/README.md) |
+| [Remove-StorageExplorerPerUser](Proactive-Remediations/Remove-StorageExplorerPerUser) | Removes per-user Azure Storage Explorer when it is older than the version you set, including its Installed apps entry and shortcut | [How to use it](Proactive-Remediations/Remove-StorageExplorerPerUser/README.md) |
 | [Remove-ZoomPerUser](Proactive-Remediations/Remove-ZoomPerUser) | Finds and removes per-user installs of Zoom from every user profile | [How to use it](Proactive-Remediations/Remove-ZoomPerUser/README.md) |
 | [Remove-FirefoxPerUser](Proactive-Remediations/Remove-FirefoxPerUser) | Finds and removes per-user installs of Firefox from every user profile | [How to use it](Proactive-Remediations/Remove-FirefoxPerUser/README.md) |
 
