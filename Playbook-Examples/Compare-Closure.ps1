@@ -11,7 +11,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           24/12/2026
-    Version:        2.0
+    Version:        1.0
 #>
 
 # ---- Settings ----
