@@ -14,6 +14,7 @@ Install, uninstall and detection scripts to wrap as an Intune Win32 app.
 | --- | --- | --- |
 | [Replace-NodeJs](Win32-Apps/Replace-NodeJs) | Removes every installed version of Node.js, installs the MSI in the folder, and detects a version equal to or greater than the one you set. Easy to reuse for other MSI apps | [How to use it](Win32-Apps/Replace-NodeJs/README.md) |
 | [EndOfLife-DotNet](Win32-Apps/EndOfLife-DotNet) | Detects end-of-life .NET runtimes and removes the version folders left under `dotnet\shared` | [Why end-of-life .NET runtimes keep coming back](https://meroendpoint.com/notes/remove-end-of-life-dotnet-runtimes-intune) |
+| [Remove-MBAM](Win32-Apps/Remove-MBAM) | Removes every version of MDOP MBAM, including orphaned Installed apps entries, with a detection script to confirm it has gone | [How to use it](Win32-Apps/Remove-MBAM/README.md) |
 
 ### Proactive remediations
 
