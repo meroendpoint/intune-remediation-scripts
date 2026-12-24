@@ -43,7 +43,7 @@ Names follow the job: `Detect-` checks, `Remove-` removes, `Replace-` removes th
 
 - Test on a pilot group first. Your list of versions will differ from ours.
 - Check what still needs the old version before you remove it.
-- Provided as-is, with no warranty.
+- Free to use under the [MIT licence](LICENSE). Provided as-is, with no warranty.
 
 ## Need something deeper?
 
