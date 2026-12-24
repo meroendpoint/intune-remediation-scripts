@@ -2,7 +2,7 @@
 
 # Intune remediation scripts
 
-PowerShell detection and remediation scripts for Microsoft Intune, from [MERO Endpoint](https://meroendpoint.com).
+PowerShell detection and remediation scripts for Microsoft Intune, and the Defender advanced hunting queries that go with them, from [MERO Endpoint](https://meroendpoint.com).
 
 Each script goes with a write-up in our [Notes from the field](https://meroendpoint.com/notes).
 
@@ -28,6 +28,14 @@ Detection and remediation pairs for Intune Remediations.
 | [Remove-StorageExplorerPerUser](Proactive-Remediations/Remove-StorageExplorerPerUser) | Removes per-user Azure Storage Explorer when it is older than the version you set, including its Installed apps entry and shortcut | [How to use it](Proactive-Remediations/Remove-StorageExplorerPerUser/README.md) |
 | [Remove-ZoomPerUser](Proactive-Remediations/Remove-ZoomPerUser) | Finds and removes per-user installs of Zoom from every user profile | [How to use it](Proactive-Remediations/Remove-ZoomPerUser/README.md) |
 | [Remove-FirefoxPerUser](Proactive-Remediations/Remove-FirefoxPerUser) | Finds and removes per-user installs of Firefox from every user profile | [How to use it](Proactive-Remediations/Remove-FirefoxPerUser/README.md) |
+
+### Advanced hunting queries
+
+KQL queries for Microsoft Defender that find what the scripts fix.
+
+| Folder | What it does | Guide |
+| --- | --- | --- |
+| [Advanced-Hunting](Advanced-Hunting) | Six queries: app versions, devices with an app, CVE exposure, vulnerable installs with paths, orphaned registry entries and per-user installs | [How to use them](Advanced-Hunting/README.md) |
 
 ## One pattern for every script
 
