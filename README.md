@@ -1,3 +1,5 @@
+[![MERO Endpoint](assets/mero-endpoint.png)](https://meroendpoint.com)
+
 # Intune remediation scripts
 
 PowerShell detection and remediation scripts for Microsoft Intune, from [MERO Endpoint](https://meroendpoint.com).
