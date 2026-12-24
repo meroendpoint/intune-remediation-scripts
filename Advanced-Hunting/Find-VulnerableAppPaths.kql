@@ -1,0 +1,31 @@
+// SYNOPSIS
+//     List Vulnerable Devices For An App With Install Paths
+// DESCRIPTION
+//     One row per device that Defender flags as vulnerable for the app, with the versions,
+//     the number of CVEs and the folders the app is installed in.
+//     An empty Paths column usually means a per-user or Store install.
+// TABLES
+//     DeviceTvmSoftwareVulnerabilities, DeviceTvmSoftwareEvidenceBeta
+// NOTES
+//     Company:        MERO Corporation
+//     Author:         MERO Endpoint
+//     Date:           24/12/2026
+//     Version:        1.0
+//
+// ---- Settings ----
+let App = "python";                                      // part of the app name
+let Platforms = dynamic(["Windows10", "Windows11"]);   // endpoints only, no servers
+//
+// ---- Query ----
+DeviceTvmSoftwareVulnerabilities
+| where SoftwareName has App
+| where OSPlatform in (Platforms)
+| summarize Software = make_set(SoftwareName), Versions = make_set(SoftwareVersion), CVEs = dcount(CveId), Severity = make_set(VulnerabilitySeverityLevel) by DeviceId, DeviceName, OSPlatform
+| join kind=leftouter (
+    DeviceTvmSoftwareEvidenceBeta
+    | where SoftwareName has App
+    | mv-expand Path = DiskPaths to typeof(string)
+    | summarize Paths = make_set(Path) by DeviceId
+) on DeviceId
+| project DeviceName, OSPlatform, Software, Versions, CVEs, Severity, Paths
+| order by DeviceName asc

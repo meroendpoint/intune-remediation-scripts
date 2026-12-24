@@ -1,0 +1,24 @@
+// SYNOPSIS
+//     List Devices Exposed To One CVE
+// DESCRIPTION
+//     Lists each device Defender flags for the CVE, with the app and the fix it recommends.
+//     No rows means no exposed devices, or Defender does not list the CVE yet.
+//     To check which, run:  DeviceTvmSoftwareVulnerabilitiesKB | where CveId =~ "CVE-0000-00000"
+// TABLES
+//     DeviceTvmSoftwareVulnerabilities
+// NOTES
+//     Company:        MERO Corporation
+//     Author:         MERO Endpoint
+//     Date:           24/12/2026
+//     Version:        1.0
+//
+// ---- Settings ----
+let Cve = "CVE-0000-00000";                              // the CVE to check
+let Platforms = dynamic(["Windows10", "Windows11"]);   // endpoints only, no servers
+//
+// ---- Query ----
+DeviceTvmSoftwareVulnerabilities
+| where CveId =~ Cve
+| where OSPlatform in (Platforms)
+| project DeviceName, OSPlatform, SoftwareName, SoftwareVersion, VulnerabilitySeverityLevel, RecommendedSecurityUpdate
+| order by DeviceName asc

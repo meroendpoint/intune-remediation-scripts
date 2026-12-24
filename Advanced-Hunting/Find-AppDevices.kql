@@ -1,0 +1,23 @@
+// SYNOPSIS
+//     List Every Device With An App And Its Version
+// DESCRIPTION
+//     Lists each device that has the app, with the installed version.
+//     Export the result to build the device group for a deployment.
+// TABLES
+//     DeviceTvmSoftwareInventory
+// NOTES
+//     Company:        MERO Corporation
+//     Author:         MERO Endpoint
+//     Date:           24/12/2026
+//     Version:        1.0
+//
+// ---- Settings ----
+let App = "azure data studio";                           // part of the app name
+let Platforms = dynamic(["Windows10", "Windows11"]);   // endpoints only, no servers
+//
+// ---- Query ----
+DeviceTvmSoftwareInventory
+| where SoftwareName has App
+| where OSPlatform in (Platforms)
+| project DeviceName, OSPlatform, SoftwareVendor, SoftwareName, SoftwareVersion, EndOfSupportStatus
+| order by DeviceName asc

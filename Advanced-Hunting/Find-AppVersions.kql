@@ -1,0 +1,23 @@
+// SYNOPSIS
+//     Count Devices On Each Version Of An App
+// DESCRIPTION
+//     Shows every version of an app in the estate and how many devices are on each.
+//     The first query to run before planning an update.
+// TABLES
+//     DeviceTvmSoftwareInventory
+// NOTES
+//     Company:        MERO Corporation
+//     Author:         MERO Endpoint
+//     Date:           24/12/2026
+//     Version:        1.0
+//
+// ---- Settings ----
+let App = "putty";                                       // part of the app name
+let Platforms = dynamic(["Windows10", "Windows11"]);   // endpoints only, no servers
+//
+// ---- Query ----
+DeviceTvmSoftwareInventory
+| where SoftwareName has App
+| where OSPlatform in (Platforms)
+| summarize Devices = dcount(DeviceId) by SoftwareName, SoftwareVersion, EndOfSupportStatus
+| order by SoftwareName asc, SoftwareVersion asc

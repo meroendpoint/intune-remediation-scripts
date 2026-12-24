@@ -1,0 +1,28 @@
+// SYNOPSIS
+//     Find Installs That Are Only A Leftover Registry Entry
+// DESCRIPTION
+//     Shows whether Defender found real files for the app or only a registry entry.
+//     Registry only means the app has gone but its Installed apps entry was left behind,
+//     so the finding clears by deleting that entry.
+// TABLES
+//     DeviceTvmSoftwareEvidenceBeta, DeviceInfo
+// NOTES
+//     Company:        MERO Corporation
+//     Author:         MERO Endpoint
+//     Date:           24/12/2026
+//     Version:        1.0
+//
+// ---- Settings ----
+let App = "mbam";                                        // part of the app name
+//
+// ---- Query ----
+DeviceTvmSoftwareEvidenceBeta
+| where SoftwareName has App
+| extend DiskPath = tostring(DiskPaths), RegistryPath = tostring(RegistryPaths)
+| extend Evidence = iff(isempty(DiskPath) or DiskPath == "[]", "Registry only (orphaned entry)", "Files on disk")
+| join kind=leftouter (
+    DeviceInfo
+    | summarize arg_max(Timestamp, DeviceName) by DeviceId
+) on DeviceId
+| project DeviceName, SoftwareName, SoftwareVersion, Evidence, DiskPath, RegistryPath
+| order by Evidence asc, DeviceName asc

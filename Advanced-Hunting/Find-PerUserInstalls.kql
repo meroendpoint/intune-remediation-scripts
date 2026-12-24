@@ -1,0 +1,28 @@
+// SYNOPSIS
+//     Find Apps Installed Inside A User Profile
+// DESCRIPTION
+//     Lists copies of the app installed under C:\Users, with the user name taken from the path.
+//     These are the installs a normal Intune app cannot see or update.
+// TABLES
+//     DeviceTvmSoftwareEvidenceBeta, DeviceInfo
+// NOTES
+//     Company:        MERO Corporation
+//     Author:         MERO Endpoint
+//     Date:           24/12/2026
+//     Version:        1.0
+//
+// ---- Settings ----
+let App = "python";                                      // part of the app name
+//
+// ---- Query ----
+DeviceTvmSoftwareEvidenceBeta
+| where SoftwareName has App
+| mv-expand Path = DiskPaths to typeof(string)
+| where Path has @"\Users\"
+| extend Username = extract(@"\\Users\\([^\\]+)", 1, Path)
+| join kind=leftouter (
+    DeviceInfo
+    | summarize arg_max(Timestamp, DeviceName) by DeviceId
+) on DeviceId
+| project DeviceName, Username, SoftwareName, SoftwareVersion, Path, LastSeenTime
+| order by DeviceName asc
