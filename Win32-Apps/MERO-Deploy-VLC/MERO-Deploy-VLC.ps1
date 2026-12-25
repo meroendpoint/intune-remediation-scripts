@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           25/12/2026
-    Version:        1.2
+    Version:        1.3
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install')
@@ -68,7 +68,7 @@ function Get-App {
 # The warning window. It runs as the logged-on user so they can see it.
 $Window = @'
 param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo, [int]$DefersLeft)
-$Result = 0
+$Marker = "$PSScriptRoot\Deferred.txt"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -107,7 +107,7 @@ if ($DefersLeft -gt 0) {
     $Defer = New-Object Windows.Forms.Button
     $Defer.Text = "Defer ($DefersLeft left)"
     $Defer.SetBounds(230, 200, 140, 34)
-    $Defer.Add_Click({ $script:Result = 10; $Form.Close() })
+    $Defer.Add_Click({ Set-Content $Marker 1; $Form.Close() })
     $Form.Controls.Add($Defer)
 }
 
@@ -120,17 +120,19 @@ $Timer.Add_Tick({
 })
 $Timer.Start()
 [void]$Form.ShowDialog()
-exit $Result
 '@
 
 function Show-Warning($Text, $DefersLeft) {    # returns true if the user deferred
     $Dir  = "$env:ProgramData\MERO-Deploy"
     $Task = 'MERO-Deploy-Warning'
+    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
     New-Item $Dir -ItemType Directory -Force | Out-Null
+    icacls $Dir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null    # let the user's window write its answer
     Set-Content "$Dir\Warning.ps1" $Window
     if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
 
-    $Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`" -Title `"$WindowTitle`" -Text `"$Text`" -Seconds $WarnSeconds -Logo `"$Dir\Logo.png`" -DefersLeft $DefersLeft"
+    # conhost --headless stops a console window flashing up before the warning
+    $Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`" -Title `"$WindowTitle`" -Text `"$Text`" -Seconds $WarnSeconds -Logo `"$Dir\Logo.png`" -DefersLeft $DefersLeft"
     $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545'    # the logged-on user
     $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
@@ -140,10 +142,10 @@ function Show-Warning($Text, $DefersLeft) {    # returns true if the user deferr
     $Waited = 3
     while ((Get-ScheduledTask $Task).State -eq 'Running' -and $Waited -lt ($WarnSeconds + 10)) { Start-Sleep 1; $Waited++ }
 
-    $Result = (Get-ScheduledTaskInfo $Task).LastTaskResult
+    $Deferred = Test-Path "$Dir\Deferred.txt"
     Unregister-ScheduledTask $Task -Confirm:$false
     Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
-    $Result -eq 10
+    $Deferred
 }
 
 # Warn the user, let them defer, then close the app
