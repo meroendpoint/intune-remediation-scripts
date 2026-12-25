@@ -7,8 +7,12 @@ Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 ## What it does
 
 - Installs and uninstalls from one script (`-Mode Uninstall` to remove)
-- Shows the user a warning window with your logo, a countdown and a Continue now button, then closes the app
+- Shows the user a warning window with your logo, a 15 minute countdown and a Continue now button, then closes the app
 - Lets the user defer up to 3 times. A deferral exits with code 1602, so Intune tries again later
+- Tells the user when it has finished, if their app was closed
+- Skips the install when the version you set, or a newer one, is already installed
+- Can remove every installed version first (`$RemoveOld`)
+- Has a marked section for your own steps, such as a prerequisite or a config file
 - Runs an EXE or MSI installer from the `Files` folder
 - Checks the result in Add or Remove Programs, so a failed install reports as failed
 - Passes reboot codes 3010 and 1641 back to Intune
@@ -45,11 +49,26 @@ Copy the script and change the Settings block at the top. Nothing below it needs
 | --- | --- |
 | `$AppName` | The name as shown in Add or Remove Programs |
 | `$Installer` | The installer file name. A wildcard is fine |
+| `$Version` | The version you are deploying. Blank to always install |
 | `$InstallArgs`, `$UninstallArgs` | The silent switches |
+| `$RemoveOld` | `$true` to remove every installed version before installing |
 | `$CloseApps` | Process names to close first |
 | `$WarnSeconds` | How long the warning shows. 0 for no warning |
+| `$DoneSeconds` | How long the finished message shows. 0 for no message |
 | `$MaxDefers` | How many times a user can defer. 0 for no Defer button |
 | `$Logo`, `$WindowTitle` | The logo file and the title of the warning window |
+
+## Add your own steps
+
+The script has a section called "Your own steps (optional)" with four empty slots: `$BeforeInstall`, `$AfterInstall`, `$BeforeUninstall` and `$AfterUninstall`. Add your lines between the braces, for example a prerequisite:
+
+```powershell
+$BeforeInstall = {
+    Run "$PSScriptRoot\Files\VC_redist.x64.exe" '/install /quiet /norestart'
+}
+```
+
+`Run` starts a program, waits for it and stops the deployment if it fails.
 
 ## Before you roll it out
 
