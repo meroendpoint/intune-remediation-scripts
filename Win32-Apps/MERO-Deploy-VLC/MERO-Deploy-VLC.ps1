@@ -3,9 +3,9 @@
     MERO Deploy - VLC media player
 .DESCRIPTION
     A simple take on PSAppDeployToolkit. Installs or uninstalls VLC media
-    player: shows the user a warning window with your logo, closes the app,
-    runs the installer, checks the result and writes a log to
-    C:\Windows\Logs\Software.
+    player: shows the user a warning window with your logo, lets them defer
+    up to 3 times, closes the app, runs the installer, checks the result and
+    writes a log to C:\Windows\Logs\Software.
 
     Layout:     MERO-Deploy-VLC.ps1
                 Logo.png                    (optional)
@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           25/12/2026
-    Version:        1.1
+    Version:        1.2
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install')
@@ -28,6 +28,8 @@ $InstallArgs   = '/S'                  # silent switch for an .exe installer
 $UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
 $CloseApps     = 'vlc'                 # process names to close, e.g. 'vlc','other'
 $WarnSeconds   = 60                    # warning shown before closing (0 = no warning)
+$MaxDefers     = 3                     # times a user can defer (0 = no Defer button)
+$DeferCode     = 1602                  # exit code returned to Intune when the user defers
 $Logo          = 'Logo.png'            # logo on the warning window, beside this script ('' = none)
 $WindowTitle   = 'Software update'     # title of the warning window
 $OkCodes       = 0, 1641, 3010         # exit codes treated as success
@@ -65,7 +67,8 @@ function Get-App {
 
 # The warning window. It runs as the logged-on user so they can see it.
 $Window = @'
-param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo)
+param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo, [int]$DefersLeft)
+$Result = 0
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -99,6 +102,15 @@ $Button.SetBounds(150, 200, 140, 34)
 $Button.Add_Click({ $Form.Close() })
 $Form.Controls.Add($Button)
 
+if ($DefersLeft -gt 0) {
+    $Button.Left = 70
+    $Defer = New-Object Windows.Forms.Button
+    $Defer.Text = "Defer ($DefersLeft left)"
+    $Defer.SetBounds(230, 200, 140, 34)
+    $Defer.Add_Click({ $script:Result = 10; $Form.Close() })
+    $Form.Controls.Add($Defer)
+}
+
 $Timer = New-Object Windows.Forms.Timer
 $Timer.Interval = 1000
 $Timer.Add_Tick({
@@ -108,16 +120,17 @@ $Timer.Add_Tick({
 })
 $Timer.Start()
 [void]$Form.ShowDialog()
+exit $Result
 '@
 
-function Show-Warning($Text) {
+function Show-Warning($Text, $DefersLeft) {    # returns true if the user deferred
     $Dir  = "$env:ProgramData\MERO-Deploy"
     $Task = 'MERO-Deploy-Warning'
     New-Item $Dir -ItemType Directory -Force | Out-Null
     Set-Content "$Dir\Warning.ps1" $Window
     if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
 
-    $Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`" -Title `"$WindowTitle`" -Text `"$Text`" -Seconds $WarnSeconds -Logo `"$Dir\Logo.png`""
+    $Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`" -Title `"$WindowTitle`" -Text `"$Text`" -Seconds $WarnSeconds -Logo `"$Dir\Logo.png`" -DefersLeft $DefersLeft"
     $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545'    # the logged-on user
     $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
@@ -127,15 +140,28 @@ function Show-Warning($Text) {
     $Waited = 3
     while ((Get-ScheduledTask $Task).State -eq 'Running' -and $Waited -lt ($WarnSeconds + 10)) { Start-Sleep 1; $Waited++ }
 
+    $Result = (Get-ScheduledTaskInfo $Task).LastTaskResult
     Unregister-ScheduledTask $Task -Confirm:$false
     Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    $Result -eq 10
 }
 
-# Warn the user, then close the app
+# Warn the user, let them defer, then close the app
+$DeferKey = "HKLM:\SOFTWARE\MERO-Deploy\$AppName"
+$Used     = [int](Get-ItemProperty $DeferKey -ErrorAction SilentlyContinue).Defers
+
 if (Get-Process $CloseApps -ErrorAction SilentlyContinue) {
     if ($WarnSeconds -gt 0) {
         Write-Host "$AppName is open - warning the user for $WarnSeconds seconds"
-        Show-Warning "IT is about to $($Mode.ToLower()) $AppName. Please save your work."
+        $Left = [Math]::Max($MaxDefers - $Used, 0)
+        $Text = "IT is about to $($Mode.ToLower()) $AppName. Please save your work."
+        if ($MaxDefers -gt 0 -and $Left -eq 0) { $Text += " It can no longer be deferred." }
+        if (Show-Warning $Text $Left) {
+            New-Item $DeferKey -Force | Out-Null
+            Set-ItemProperty $DeferKey Defers ($Used + 1)
+            Write-Host "The user deferred ($($Used + 1) of $MaxDefers)"
+            Finish $DeferCode
+        }
     }
     Get-Process $CloseApps -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
@@ -161,4 +187,5 @@ if ($Mode -eq 'Uninstall') {
     if (Get-App) { Write-Host "$AppName is still installed"; Finish 1 }
 }
 
+Remove-Item $DeferKey -ErrorAction SilentlyContinue    # done - reset the defer count
 Finish $Code

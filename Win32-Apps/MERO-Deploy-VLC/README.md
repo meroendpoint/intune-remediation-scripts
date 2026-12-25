@@ -8,6 +8,7 @@ Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 
 - Installs and uninstalls from one script (`-Mode Uninstall` to remove)
 - Shows the user a warning window with your logo, a countdown and a Continue now button, then closes the app
+- Lets the user defer up to 3 times. A deferral exits with code 1602, so Intune tries again later
 - Runs an EXE or MSI installer from the `Files` folder
 - Checks the result in Add or Remove Programs, so a failed install reports as failed
 - Passes reboot codes 3010 and 1641 back to Intune
@@ -47,6 +48,7 @@ Copy the script and change the Settings block at the top. Nothing below it needs
 | `$InstallArgs`, `$UninstallArgs` | The silent switches |
 | `$CloseApps` | Process names to close first |
 | `$WarnSeconds` | How long the warning shows. 0 for no warning |
+| `$MaxDefers` | How many times a user can defer. 0 for no Defer button |
 | `$Logo`, `$WindowTitle` | The logo file and the title of the warning window |
 
 ## Before you roll it out
