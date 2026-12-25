@@ -6,6 +6,11 @@ PowerShell detection and remediation scripts for Microsoft Intune, and the Defen
 
 Each script goes with a write-up in our [Notes from the field](https://meroendpoint.com/notes).
 
+> [!TIP]
+> **New: [MERO Deploy](Win32-Apps/MERO-Deploy-VLC), a simpler alternative to PSAppDeployToolkit.** One plain PowerShell script that warns the user with your logo, lets them defer up to 3 times, closes the app, installs or uninstalls it and tells them when it is done. [Full guide](https://meroendpoint.com/mero-deploy) · [VLC script](Win32-Apps/MERO-Deploy-VLC) · [MSI example (Node.js)](Win32-Apps/MERO-Deploy-NodeJs)
+
+<a href="Win32-Apps/MERO-Deploy-VLC"><img src="assets/mero-deploy-window.png" alt="MERO Deploy warning window with the MERO Endpoint logo, a countdown and Continue now and Defer buttons" width="420"></a>
+
 ## Scripts
 
 ### Win32 apps
