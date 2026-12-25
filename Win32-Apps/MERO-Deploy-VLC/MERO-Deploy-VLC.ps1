@@ -1,0 +1,164 @@
+<#
+.SYNOPSIS
+    MERO Deploy - VLC media player
+.DESCRIPTION
+    A simple take on PSAppDeployToolkit. Installs or uninstalls VLC media
+    player: shows the user a warning window with your logo, closes the app,
+    runs the installer, checks the result and writes a log to
+    C:\Windows\Logs\Software.
+
+    Layout:     MERO-Deploy-VLC.ps1
+                Logo.png                    (optional)
+                Files\vlc-x.x.x-win64.exe
+    Install:    powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-VLC.ps1
+    Uninstall:  powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-VLC.ps1 -Mode Uninstall
+.NOTES
+    Company:        MERO Corporation
+    Author:         MERO Endpoint
+    Date:           25/12/2026
+    Version:        1.1
+#>
+
+param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install')
+
+# ---- Settings ----
+$AppName       = 'VLC media player'    # name as shown in Add/Remove Programs
+$Installer     = 'vlc-*-win64.exe'     # file in the Files folder (.exe or .msi)
+$InstallArgs   = '/S'                  # silent switch for an .exe installer
+$UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
+$CloseApps     = 'vlc'                 # process names to close, e.g. 'vlc','other'
+$WarnSeconds   = 60                    # warning shown before closing (0 = no warning)
+$Logo          = 'Logo.png'            # logo on the warning window, beside this script ('' = none)
+$WindowTitle   = 'Software update'     # title of the warning window
+$OkCodes       = 0, 1641, 3010         # exit codes treated as success
+
+# ---- Script ----
+if ($env:PROCESSOR_ARCHITEW6432) {     # relaunch in 64-bit PowerShell
+    & "$env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe" -ExecutionPolicy Bypass -File $PSCommandPath -Mode $Mode
+    exit $LASTEXITCODE
+}
+
+$LogDir = "$env:windir\Logs\Software"
+New-Item $LogDir -ItemType Directory -Force | Out-Null
+Start-Transcript "$LogDir\$($AppName -replace '\W','_')_$Mode.log" -Force | Out-Null
+$Code = 0
+
+function Finish($ExitCode) {
+    Write-Host "Finished with exit code $ExitCode"
+    Stop-Transcript | Out-Null
+    exit $ExitCode
+}
+
+function Run($Exe, $Arguments) {
+    Write-Host "Running: $Exe $Arguments"
+    $p = Start-Process $Exe $Arguments -Wait -PassThru -WindowStyle Hidden
+    Write-Host "Exit code: $($p.ExitCode)"
+    if ($p.ExitCode -notin $OkCodes) { Finish $p.ExitCode }
+    if ($p.ExitCode) { $script:Code = $p.ExitCode }
+}
+
+function Get-App {
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like "$AppName*" }
+}
+
+# The warning window. It runs as the logged-on user so they can see it.
+$Window = @'
+param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$Form = New-Object Windows.Forms.Form
+$Form.Text = $Title
+$Form.ClientSize = New-Object Drawing.Size(440, 250)
+$Form.StartPosition = 'CenterScreen'
+$Form.FormBorderStyle = 'FixedDialog'
+$Form.ControlBox = $false
+$Form.TopMost = $true
+$Form.BackColor = 'White'
+
+if ($Logo -and (Test-Path $Logo)) {
+    $Picture = New-Object Windows.Forms.PictureBox
+    $Picture.Image = [Drawing.Image]::FromFile($Logo)
+    $Picture.SizeMode = 'Zoom'
+    $Picture.SetBounds(20, 15, 400, 80)
+    $Form.Controls.Add($Picture)
+}
+
+$Label = New-Object Windows.Forms.Label
+$Label.Font = New-Object Drawing.Font('Segoe UI', 11)
+$Label.TextAlign = 'MiddleCenter'
+$Label.SetBounds(20, 105, 400, 85)
+$Label.Text = "$Text`n`nClosing in $Seconds seconds."
+$Form.Controls.Add($Label)
+
+$Button = New-Object Windows.Forms.Button
+$Button.Text = 'Continue now'
+$Button.SetBounds(150, 200, 140, 34)
+$Button.Add_Click({ $Form.Close() })
+$Form.Controls.Add($Button)
+
+$Timer = New-Object Windows.Forms.Timer
+$Timer.Interval = 1000
+$Timer.Add_Tick({
+    $script:Seconds--
+    $Label.Text = "$Text`n`nClosing in $script:Seconds seconds."
+    if ($script:Seconds -le 0) { $Form.Close() }
+})
+$Timer.Start()
+[void]$Form.ShowDialog()
+'@
+
+function Show-Warning($Text) {
+    $Dir  = "$env:ProgramData\MERO-Deploy"
+    $Task = 'MERO-Deploy-Warning'
+    New-Item $Dir -ItemType Directory -Force | Out-Null
+    Set-Content "$Dir\Warning.ps1" $Window
+    if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
+
+    $Action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`" -Title `"$WindowTitle`" -Text `"$Text`" -Seconds $WarnSeconds -Logo `"$Dir\Logo.png`""
+    $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545'    # the logged-on user
+    $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
+    Start-ScheduledTask $Task
+
+    Start-Sleep 3                      # wait until the window closes or the time runs out
+    $Waited = 3
+    while ((Get-ScheduledTask $Task).State -eq 'Running' -and $Waited -lt ($WarnSeconds + 10)) { Start-Sleep 1; $Waited++ }
+
+    Unregister-ScheduledTask $Task -Confirm:$false
+    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Warn the user, then close the app
+if (Get-Process $CloseApps -ErrorAction SilentlyContinue) {
+    if ($WarnSeconds -gt 0) {
+        Write-Host "$AppName is open - warning the user for $WarnSeconds seconds"
+        Show-Warning "IT is about to $($Mode.ToLower()) $AppName. Please save your work."
+    }
+    Get-Process $CloseApps -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+if ($Mode -eq 'Install') {
+    $File = Get-ChildItem "$PSScriptRoot\Files\$Installer" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $File) { Write-Host "Installer not found in the Files folder"; Finish 1 }
+
+    if ($File.Extension -eq '.msi') { Run 'msiexec.exe' "/i `"$($File.FullName)`" /qn /norestart" }
+    else                            { Run $File.FullName $InstallArgs }
+
+    if (-not (Get-App)) { Write-Host "$AppName not found after install"; Finish 1 }
+}
+
+if ($Mode -eq 'Uninstall') {
+    foreach ($App in Get-App) {
+        if ($App.WindowsInstaller -eq 1)                       { Run 'msiexec.exe' "/x $($App.PSChildName) /qn /norestart" }
+        elseif ($App.UninstallString -match '^"?(.+?\.exe)')   { Run $Matches[1] $UninstallArgs }
+    }
+
+    $Waited = 0                        # some uninstallers carry on in the background
+    while ((Get-App) -and $Waited -lt 60) { Start-Sleep 2; $Waited += 2 }
+    if (Get-App) { Write-Host "$AppName is still installed"; Finish 1 }
+}
+
+Finish $Code
