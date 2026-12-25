@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           25/12/2026
-    Version:        1.3
+    Version:        1.4
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install')
@@ -27,7 +27,7 @@ $Installer     = 'vlc-*-win64.exe'     # file in the Files folder (.exe or .msi)
 $InstallArgs   = '/S'                  # silent switch for an .exe installer
 $UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
 $CloseApps     = 'vlc'                 # process names to close, e.g. 'vlc','other'
-$WarnSeconds   = 60                    # warning shown before closing (0 = no warning)
+$WarnSeconds   = 900                   # warning shown before closing, 900 = 15 minutes (0 = no warning)
 $MaxDefers     = 3                     # times a user can defer (0 = no Defer button)
 $DeferCode     = 1602                  # exit code returned to Intune when the user defers
 $Logo          = 'Logo.png'            # logo on the warning window, beside this script ('' = none)
@@ -69,12 +69,13 @@ function Get-App {
 $Window = @'
 param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo, [int]$DefersLeft)
 $Marker = "$PSScriptRoot\Deferred.txt"
+function Get-Message { "$Text`n`nIt will close automatically in {0}:{1:00}." -f [Math]::Floor($script:Seconds / 60), ($script:Seconds % 60) }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $Form = New-Object Windows.Forms.Form
 $Form.Text = $Title
-$Form.ClientSize = New-Object Drawing.Size(440, 250)
+$Form.ClientSize = New-Object Drawing.Size(440, 285)
 $Form.StartPosition = 'CenterScreen'
 $Form.FormBorderStyle = 'FixedDialog'
 $Form.ControlBox = $false
@@ -92,13 +93,13 @@ if ($Logo -and (Test-Path $Logo)) {
 $Label = New-Object Windows.Forms.Label
 $Label.Font = New-Object Drawing.Font('Segoe UI', 11)
 $Label.TextAlign = 'MiddleCenter'
-$Label.SetBounds(20, 105, 400, 85)
-$Label.Text = "$Text`n`nClosing in $Seconds seconds."
+$Label.SetBounds(20, 105, 400, 115)
+$Label.Text = Get-Message
 $Form.Controls.Add($Label)
 
 $Button = New-Object Windows.Forms.Button
 $Button.Text = 'Continue now'
-$Button.SetBounds(150, 200, 140, 34)
+$Button.SetBounds(150, 235, 140, 34)
 $Button.Add_Click({ $Form.Close() })
 $Form.Controls.Add($Button)
 
@@ -106,7 +107,7 @@ if ($DefersLeft -gt 0) {
     $Button.Left = 70
     $Defer = New-Object Windows.Forms.Button
     $Defer.Text = "Defer ($DefersLeft left)"
-    $Defer.SetBounds(230, 200, 140, 34)
+    $Defer.SetBounds(230, 235, 140, 34)
     $Defer.Add_Click({ Set-Content $Marker 1; $Form.Close() })
     $Form.Controls.Add($Defer)
 }
@@ -115,7 +116,7 @@ $Timer = New-Object Windows.Forms.Timer
 $Timer.Interval = 1000
 $Timer.Add_Tick({
     $script:Seconds--
-    $Label.Text = "$Text`n`nClosing in $script:Seconds seconds."
+    $Label.Text = Get-Message
     if ($script:Seconds -le 0) { $Form.Close() }
 })
 $Timer.Start()
@@ -138,9 +139,10 @@ function Show-Warning($Text, $DefersLeft) {    # returns true if the user deferr
     Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
     Start-ScheduledTask $Task
 
-    Start-Sleep 3                      # wait until the window closes or the time runs out
+    Start-Sleep 3                      # wait until the window closes, the user closes the app or the time runs out
     $Waited = 3
-    while ((Get-ScheduledTask $Task).State -eq 'Running' -and $Waited -lt ($WarnSeconds + 10)) { Start-Sleep 1; $Waited++ }
+    while ((Get-ScheduledTask $Task).State -eq 'Running' -and (Get-Process $CloseApps -ErrorAction SilentlyContinue) -and $Waited -lt ($WarnSeconds + 10)) { Start-Sleep 1; $Waited++ }
+    Stop-ScheduledTask $Task -ErrorAction SilentlyContinue
 
     $Deferred = Test-Path "$Dir\Deferred.txt"
     Unregister-ScheduledTask $Task -Confirm:$false
@@ -155,9 +157,10 @@ $Used     = [int](Get-ItemProperty $DeferKey -ErrorAction SilentlyContinue).Defe
 if (Get-Process $CloseApps -ErrorAction SilentlyContinue) {
     if ($WarnSeconds -gt 0) {
         Write-Host "$AppName is open - warning the user for $WarnSeconds seconds"
-        $Left = [Math]::Max($MaxDefers - $Used, 0)
-        $Text = "IT is about to $($Mode.ToLower()) $AppName. Please save your work."
-        if ($MaxDefers -gt 0 -and $Left -eq 0) { $Text += " It can no longer be deferred." }
+        $Left  = [Math]::Max($MaxDefers - $Used, 0)
+        $Doing = if ($Mode -eq 'Install') { 'updating' } else { 'removing' }
+        $Text  = "We are $Doing $AppName, but it is open. Please save your work and close it."
+        if ($MaxDefers -gt 0 -and $Left -eq 0) { $Text += " This can no longer be deferred." }
         if (Show-Warning $Text $Left) {
             New-Item $DeferKey -Force | Out-Null
             Set-ItemProperty $DeferKey Defers ($Used + 1)
