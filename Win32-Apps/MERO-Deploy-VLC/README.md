@@ -14,7 +14,8 @@ Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 - Lets the user defer up to 3 times. A deferral exits with code 1602, so Intune tries again later
 - Tells the user when it has finished, if their app was closed
 - Skips the install when the version you set, or a newer one, is already installed
-- Can remove every installed version first (`$RemoveOld`)
+- Can remove older versions first (`$RemoveOld`)
+- Leaves the app open, and tries again later, if the warning closes without an answer
 - Has a marked section for your own steps, such as a prerequisite or a config file
 - Runs an EXE or MSI installer from the `Files` folder
 - Checks the result in Add or Remove Programs, so a failed install reports as failed
@@ -51,15 +52,18 @@ Copy the script and change the Settings block at the top. Nothing below it needs
 
 | Setting | What it is |
 | --- | --- |
-| `$AppName` | The name as shown in Add or Remove Programs |
-| `$Installer` | The installer file name. A wildcard is fine |
+| `$AppName` | The full name as shown in Add or Remove Programs, without the version. `VLC media player`, not `VLC` |
+| `$Installer` | The installer file name. A wildcard is fine, as long as only one file matches |
 | `$Version` | The version you are deploying. Blank to always install |
+| `$Branch` | One release line, such as `8.0 x64`, for apps like .NET that sit side by side. Blank for the rest |
 | `$InstallArgs`, `$UninstallArgs` | The silent switches |
-| `$RemoveOld` | `$true` to remove every installed version before installing |
+| `$Transform` | An `.mst` in the `Files` folder, for an MSI |
+| `$RemoveOld` | `$true` to remove older versions before installing. Needs `$Version` |
 | `$RemoveOnly` | `$true` for a package that only takes the app off |
 | `$CloseApps` | Process names to close first |
 | `$WarnSeconds` | How long the warning shows. 0 for no warning |
 | `$DoneSeconds` | How long the finished message shows. 0 for no message |
+| `$WaitMinutes` | The longest to wait for everything it runs |
 | `$MaxDefers` | How many times a user can defer. 0 for no Defer button |
 | `$Logo`, `$WindowTitle` | The logo file and the title of the warning window |
 
