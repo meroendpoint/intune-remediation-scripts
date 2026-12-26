@@ -82,11 +82,26 @@ To use your own naming standard, change the `$NameFormat` line near the top of `
 
 ## If the user does not answer
 
-The app is only closed when the user presses Continue or the countdown ends, or when nobody is signed in. If the window cannot open, or closes without an answer, the app is left open, the script returns 1602 and Intune tries again later. If a PC keeps doing this, the log says how many times.
+The app is only closed when the user presses Continue or the countdown ends, or when nobody is signed in. If the window cannot open, or closes without an answer, the app is left open, the script returns 1602 and Intune tries again later. If a PC keeps doing this, the log says how many times. To close the app anyway after a number of missed warnings, set `$MaxMissed`. It is off to start with, because unsaved work would be lost.
 
 `-Silent` is different: it closes the app straight away, with no warning. Only use it where that is safe.
 
 Allow for the whole job in Intune. A 15 minute warning and a 40 minute limit leave little of its default 60 minutes, so raise the installation time or lower one of them.
+
+## What changed in 6.5
+
+**Update every package made with Studio 6.4 or earlier.** Each package carries its own copy of the script, so open each one and choose **More > Update to a new version**, with the same installer. Make removal packages and remediations again. The ones made with 6.0 or earlier matter most: stop using those now.
+
+- Fixed: a very long number in a version, such as `5.0.202612260101`, was read as zero. With `$RemoveOld` on, that could remove a newer app
+- Fixed: a quote in the app name or window title no longer stops the warning opening
+- Fixed: `Set-UserReg` handles quotes and backslashes for people who sign in later, too
+- Fixed: a blank setting such as `NAME=""` takes that setting out of a transform
+- Fixed: a blank silent switch in the winget catalogue is no longer mixed up with the next line
+- Fixed: Studio still works if `Known apps.csv` is missing, and words such as TODAY in an app name are left as they are
+- New: `$MaxMissed` closes the app after a number of warnings nobody answered. It is off unless you set it, because unsaved work would be lost
+- Changed: a helper left running by an installer holds things up for 1 minute, not 10
+- Changed: the log says when switches meant for an EXE are ignored for an MSI
+- Changed: a stricter check that Microsoft signed the wrapping tool
 
 ## What changed in 6.4
 
