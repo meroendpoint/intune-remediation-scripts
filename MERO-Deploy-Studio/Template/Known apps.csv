@@ -1,0 +1,12 @@
+File,AppName,Vendor,CloseApps,UninstallArgs
+vlc,VLC media player,VideoLAN,vlc,/S
+7z,7-Zip,Igor Pavlov,"7zFM,7zG",/S
+npp,Notepad++,Notepad++ Team,notepad++,/S
+winrar,WinRAR,win.rar GmbH,WinRAR,/S
+firefox,Mozilla Firefox,Mozilla,firefox,/S
+chrome,Google Chrome,Google,chrome,
+googlechrome,Google Chrome,Google,chrome,
+putty,PuTTY,Simon Tatham,putty,
+node,Node.js,Node.js,node,
+anydesk,AnyDesk,AnyDesk Software,AnyDesk,
+vscode,Microsoft Visual Studio Code,Microsoft,Code,
