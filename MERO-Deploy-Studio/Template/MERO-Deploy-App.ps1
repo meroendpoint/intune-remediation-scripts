@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           TODAY
-    Version:        3.0
+    Version:        3.4
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install', [switch]$Silent)
@@ -25,8 +25,9 @@ param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install', [switch]$Si
 $AppName       = 'App'                 # name as shown in Add/Remove Programs
 $Installer     = 'app.exe'             # file in the Files folder (.exe or .msi)
 $Version       = ''                    # e.g. '3.0.24' = skip the install if this version or newer is there ('' = always install)
-$InstallArgs   = '/S'                  # silent switch for an .exe installer
+$InstallArgs   = '/S'                  # silent switch for an .exe, or extra properties for an .msi
 $UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
+$Transform     = ''                    # .mst file in the Files folder to apply to an .msi ('' = none)
 $CloseApps     = 'app'                 # process names to close, e.g. 'vlc','other'
 $RemoveOld     = $false                # $true = remove every installed version before installing
 $RemoveOnly    = $false                # $true = this package only takes the app off
@@ -61,7 +62,7 @@ if ($env:PROCESSOR_ARCHITEW6432) {     # relaunch in 64-bit PowerShell
     exit $LASTEXITCODE
 }
 
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host 'Run this as administrator. Intune does that for you by running it as System.' -ForegroundColor Yellow
     Start-Sleep 15                     # long enough to read it
     exit 1
@@ -97,6 +98,7 @@ function Get-App {
 
 function Remove-App {
     foreach ($App in Get-App) {
+        if (-not (Test-Path -LiteralPath $App.PSPath)) { continue }    # already went with the one before it
         $Line = "$($App.UninstallString)"
         if (($App.WindowsInstaller -eq 1 -or $Line -match 'msiexec') -and "$($App.PSChildName) $Line" -match '(\{[0-9A-F-]{36}\})') { Run 'msiexec.exe' "/x $($Matches[1]) /qn /norestart"; continue }
         $Own = $UninstallArgs
@@ -285,7 +287,8 @@ if ($Mode -eq 'Install') {
     $File = Get-ChildItem "$PSScriptRoot\Files\$Installer" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $File) { Write-Host "Installer not found in the Files folder"; Finish 1 }
 
-    if ($File.Extension -eq '.msi') { Run 'msiexec.exe' "/i `"$($File.FullName)`" /qn /norestart" }
+    $Mst = if ($Transform) { 'TRANSFORMS="{0}\Files\{1}"' -f $PSScriptRoot, $Transform }
+    if ($File.Extension -eq '.msi') { Run 'msiexec.exe' "/i `"$($File.FullName)`" $Mst $(if ($InstallArgs -notmatch '^\s*[/-]') { $InstallArgs }) /qn /norestart /l*v `"$LogDir\$($AppName -replace '\W','_')_msi.log`"" }
     else                            { Run $File.FullName $InstallArgs }
 
     if (-not (Get-App)) { Write-Host "$AppName not found after install"; Finish 1 }

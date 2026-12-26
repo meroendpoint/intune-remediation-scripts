@@ -1,12 +1,13 @@
-File,AppName,Vendor,CloseApps,UninstallArgs
-vlc,VLC media player,VideoLAN,vlc,/S
-7z,7-Zip,Igor Pavlov,"7zFM,7zG",/S
-npp,Notepad++,Notepad++ Team,notepad++,/S
-winrar,WinRAR,win.rar GmbH,WinRAR,/S
-firefox,Mozilla Firefox,Mozilla,firefox,/S
-chrome,Google Chrome,Google,chrome,
-googlechrome,Google Chrome,Google,chrome,
-putty,PuTTY,Simon Tatham,putty,
-node,Node.js,Node.js,node,
-anydesk,AnyDesk,AnyDesk Software,AnyDesk,
-vscode,Microsoft Visual Studio Code,Microsoft,Code,
+File,AppName,Vendor,CloseApps,UninstallArgs,InstallArgs,WingetId,MsiArgs
+vlc,VLC media player,VideoLAN,vlc,/S,/S,VideoLAN.VLC,
+7z,7-Zip,Igor Pavlov,"7zFM,7zG",/S,/S,7zip.7zip,
+npp,Notepad++,Notepad++ Team,notepad++,/S,/S,Notepad++.Notepad++,
+winrar,WinRAR,win.rar GmbH,WinRAR,/S,/S,RARLab.WinRAR,
+firefox,Mozilla Firefox,Mozilla,firefox,/S,/S,Mozilla.Firefox,
+chrome,Google Chrome,Google,chrome,,,,
+googlechrome,Google Chrome,Google,chrome,,,,
+putty,PuTTY,Simon Tatham,putty,,,PuTTY.PuTTY,
+node,Node.js,Node.js,node,,,OpenJS.NodeJS,
+anydesk,AnyDesk,AnyDesk Software,AnyDesk,,,AnyDesk.AnyDesk,
+vscode,Microsoft Visual Studio Code,Microsoft,Code,,,Microsoft.VisualStudioCode,
+fme,FME Form,Safe Software,,,"-d""C:\Windows\Temp\FME-installer"" -s -sp""/qn /norestart INSTALLLEVEL=3 ENABLE_POST_INSTALL_TASKS=no""",,INSTALLLEVEL=3 ENABLE_POST_INSTALL_TASKS=no
