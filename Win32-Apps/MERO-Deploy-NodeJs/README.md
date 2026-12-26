@@ -13,7 +13,9 @@ Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 | --- | --- | --- |
 | `$AppName` | `'Node.js'` | The name in Add or Remove Programs |
 | `$Installer` | `'node-v*-x64.msi'` | Picks up any Node.js x64 MSI in the `Files` folder |
-| `$InstallArgs`, `$UninstallArgs` | blank | Not used for an MSI. The script runs it silently for you |
+| `$InstallArgs` | blank | Extra MSI properties if you need them, such as `INSTALLDIR="C:\Tools\Node"`. The script adds the silent switches for you |
+| `$UninstallArgs` | blank | Only used to remove a version that came from an EXE |
+| `$Transform` | blank | An `.mst` in the `Files` folder, if you have one |
 | `$CloseApps` | `'node'` | The process to close first |
 | `$RemoveOld` | `$true` | Removes every installed version before installing the new one |
 
