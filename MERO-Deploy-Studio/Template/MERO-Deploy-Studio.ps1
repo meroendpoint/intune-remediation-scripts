@@ -36,7 +36,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           26/12/2026
-    Version:        6.4
+    Version:        6.5
 #>
 
 param([string]$Folder, [string]$Report)
@@ -61,7 +61,7 @@ function Add($State, $Text, $Fix) { [void]$Rows.Add([pscustomobject]@{ State = $
 function Add-Intune($Name, $Value) { [void]$Intune.Add([pscustomobject]@{ Name = $Name; Value = $Value }) }
 function Html($Text) { [Net.WebUtility]::HtmlEncode($Text) -replace '(\$[A-Za-z]\w*)', '<code>$1</code>' }
 function Get-VerText($Text) { if ("$Text" -replace ',\s*', '.' -match '\d+(\.\d+){1,3}') { $Matches[0] } }    # the first version number in some text
-function Get-Ver($Text) { try { [version](Get-VerText $Text) } catch { } }
+function Get-Ver($Text) { try { [version](Get-VerText $Text) } catch { } }    # nothing if a part is too long for Windows, such as a build stamp
 function Test-Version($Text) { "$Text" -match '^\d+(\.\d+){1,3}$' }    # typed exactly as Windows needs it, so v3.0 and 3.0-beta are not
 function Test-Branch($Text) { "$Text" -match '^(\d+(\.\d+){0,2}( (x64|x86|arm64))?)?$' }
 function Get-Entry($Name, $Version) { [pscustomobject]@{ DisplayName = $Name; DisplayVersion = $Version } }    # as Add or Remove Programs would list it
@@ -120,7 +120,9 @@ function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [strin
         if ($Base) { [void](& $Call $New 'ApplyTransform' @($Base, 63)) }    # keep what it already changes
         foreach ($Pair in $Pairs) {
             $Name = $Pair.Groups[1].Value
-            foreach ($Sql in ('DELETE FROM `Property` WHERE `Property` = ''{0}''' -f $Name), ('INSERT INTO `Property` (`Property`, `Value`) VALUES (''{0}'', ''{1}'')' -f $Name, $Pair.Groups[2].Value.Trim('"'))) {
+            $Put  = $Pair.Groups[2].Value.Trim('"')
+            foreach ($Sql in ('DELETE FROM `Property` WHERE `Property` = ''{0}''' -f $Name), $(if ($Put) { 'INSERT INTO `Property` (`Property`, `Value`) VALUES (''{0}'', ''{1}'')' -f $Name, $Put })) {    # NAME="" takes the setting out, as an .msi cannot hold a blank one
+                if (-not $Sql) { continue }
                 $View = & $Call $New 'OpenView' $Sql
                 [void](& $Call $View 'Execute' $null)
                 [void](& $Call $View 'Close' $null)
@@ -219,7 +221,7 @@ function Read-WingetManifest($Yaml, $Hash) {    # the installer type and silent 
     $Out = @{ Exact = [bool]$Block }
     foreach ($Key in 'InstallerType', 'Silent') {
         foreach ($Text in $(if ($Block) { $Block, $Parts[0] } else { $Parts[0], $Parts[1] })) {
-            if ("$Text" -notmatch "(?m)^\s*${Key}:\s*(.+?)\s*$") { continue }
+            if ("$Text" -notmatch "(?m)^\s*${Key}:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$") { continue }    # a blank one must not read the next line
             $Value = $Matches[1]
             if ($Value -match '^([''"])(.*)\1$') { $Value = $Matches[2].Replace("''", "'") }
             $Out[$Key] = $Value
@@ -251,9 +253,12 @@ function Find-WingetSwitch($Path, $Name, $Version) {    # looks the installer up
     }
 }
 
-function Test-Current($Ast) {    # true if the script has the same matching rules as this Studio
-    $Has = $Ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Test-AppName' }, $true)
-    [bool]$Has -and ($Has.Extent.Text -replace '\s+') -eq ($Shared['Test-AppName'] -replace '\s+')
+function Test-Current($Ast) {    # true if the script has the same matching and version rules as this Studio
+    foreach ($Name in 'Test-AppName', 'Get-Ver') {
+        $Has = $Ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Name }, $true)
+        if (-not $Has -or ($Has.Extent.Text -replace '\s+') -ne ($Shared[$Name] -replace '\s+')) { return $false }
+    }
+    $true
 }
 
 function Test-Script($File) {
@@ -276,7 +281,7 @@ function Test-Script($File) {
     if (-not $S.ContainsKey('AppName')) { Add FAIL 'There is no $AppName setting, so this is not a MERO Deploy script' 'Start from the latest MERO Deploy script and copy your settings in.'; return }
     if ($Ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'Silent') { Add WARN 'This is an older MERO Deploy script without the -Silent switch' 'Press More, then Update to a new version, to move it to the latest script.' }
 
-    if (-not (Test-Current $Ast)) { Add FAIL 'This is an older script. It can remove other apps or editions whose names start the same way, or close an app without an answer from the user' 'Press More, then Update to a new version, with the same installer. For a removal package, make it again.' }
+    if (-not (Test-Current $Ast)) { Add FAIL 'This is an older script. It can remove other apps or editions whose names start the same way, misread a very long version number, or close an app without an answer from the user' 'Press More, then Update to a new version, with the same installer. For a removal package, make it again.' }
 
     # ---- App ----
     $script:Group = 'App'
@@ -426,12 +431,13 @@ function Test-Script($File) {
     elseif ($Apps -match '\.exe$') { Add FAIL '$CloseApps has .exe on the end, so the app would never be found or closed' 'Use the name only: vlc, not vlc.exe.' }
     else                           { Add PASS "Closes $($Apps -join ', ')" }
 
-    $Bad = @('WarnSeconds', 'DoneSeconds', 'MaxDefers' | Where-Object { $S.ContainsKey($_) -and ($S[$_] -isnot [int] -or $S[$_] -lt 0) })
+    $Bad = @('WarnSeconds', 'DoneSeconds', 'MaxDefers', 'MaxMissed' | Where-Object { $S.ContainsKey($_) -and ($S[$_] -isnot [int] -or $S[$_] -lt 0) })
     foreach ($N in $Bad) { Add FAIL "`$$N must be a whole number, 0 or more" 'Take off any quotes or decimals.' }
     if (-not $Bad) {
         if ($S.WarnSeconds -gt 2700)                          { Add WARN "The warning stays up for $([Math]::Round($S.WarnSeconds / 60)) minutes. Intune stops an install after 60 minutes by default" 'Lower $WarnSeconds, or raise the installation time in Intune.' }
         elseif ($S.MaxDefers -gt 0 -and $S.WarnSeconds -eq 0) { Add WARN '$WarnSeconds is 0, so there is no warning window and the user can never defer' 'Set $WarnSeconds to 900, or $MaxDefers to 0.' }
         elseif ($S.WarnSeconds)                               { Add PASS "Warns for $([Math]::Round($S.WarnSeconds / 60, 1)) minutes with $([int]$S.MaxDefers) deferrals" }
+        if ($S.MaxMissed -gt 0 -and $S.WarnSeconds -gt 0)     { Add INFO "If nobody answers $($S.MaxMissed) warnings, the app is closed anyway and unsaved work is lost" }
     }
     if ($S.Logo) {
         $Logo = Get-Item -LiteralPath "$Folder\$($S.Logo)" -ErrorAction SilentlyContinue
@@ -541,7 +547,7 @@ function Get-WrapTool {    # Microsoft's tool, downloaded once and kept beside S
         Invoke-WebRequest $ToolUrl -OutFile $Tool -UseBasicParsing
     }
     $Sig = Get-AuthenticodeSignature -LiteralPath $Tool
-    if ($Sig.Status -ne 'Valid' -or $Sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+    if ($Sig.Status -ne 'Valid' -or ($Sig.SignerCertificate.Subject -replace '"[^"]*"') -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
         Remove-Item -LiteralPath $Tool -Force
         throw 'The wrapping tool is not signed by Microsoft, so it was deleted. Try again.'
     }
@@ -640,14 +646,16 @@ function Get-InstallerInfo($File) {    # name, vendor, version and process, from
     $Info = @{ Sure = $true }
     if ($File.Extension -eq '.msi') { $Info.Name = Get-MsiValue $File.FullName 'ProductName'; $Info.Version = Get-MsiValue $File.FullName 'ProductVersion'; $Info.Vendor = Get-MsiValue $File.FullName 'Manufacturer' }
     else                            { $Info.Name = $File.VersionInfo.ProductName; $Info.Version = $File.VersionInfo.ProductVersion; $Info.Vendor = $File.VersionInfo.CompanyName }
-    if (-not (Get-Ver $Info.Version) -or (Get-Ver $Info.Version) -le [version]'0.0.0.0') { $Info.Version = '' }
+    if ("$(Get-VerText $Info.Version)" -notmatch '[1-9]') { $Info.Version = '' }
 
     # The file name: vlc-3.0.24-win64.exe is vlc, 3.0.24
     if (-not $Info.Version -and $File.BaseName -match '\d+(\.\d+)+') { $Info.Version = $Matches[0] }
     $Short = if ($File.BaseName -match '^(7z|[A-Za-z]+)') { $Matches[1] -replace '(setup|installer|install)$' }
 
     # The list of known apps, then the same app installed on this PC
-    $Known = Import-Csv (Join-Path $PSScriptRoot 'Known apps.csv') | Where-Object { $_.File -eq $Short } | Select-Object -First 1
+    $List  = Join-Path $PSScriptRoot 'Known apps.csv'
+    $Known = if (Test-Path -LiteralPath $List) { Import-Csv -LiteralPath $List } else { @() }
+    $Known = $Known | Where-Object { $_.File -eq $Short } | Select-Object -First 1
     $Plain = "$($Info.Name)".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$'    # without the version
     $Look  = if ($Plain) { '^' + [regex]::Escape($Plain) } elseif ($Short.Length -ge 3) { "\b$Short\b" }
     $Here  = if ($Look) {
@@ -668,7 +676,7 @@ function Get-InstallerInfo($File) {    # name, vendor, version and process, from
     if (-not $Info.Name) { $Info.Name = $Short; $Info.Sure = $false }    # only a guess
 
     $Info.Name = ("$($Info.Name)".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$').TrimEnd(' -')
-    $Info.Version = if (Get-Ver $Info.Version) { (Get-VerText $Info.Version) -replace '^(\d+\.\d+.*?)(\.0+)+$', '$1' }    # 26.01.00.0 is 26.01
+    $Info.Version = if (Get-VerText $Info.Version) { (Get-VerText $Info.Version) -replace '^(\d+\.\d+.*?)(\.0+)+$', '$1' }    # 26.01.00.0 is 26.01
     $Info.Vendor  = "$($Info.Vendor)" -replace ',?\s+(Inc|Ltd|Limited|LLC|Corp|Corporation|GmbH|AG|SA|BV|Foundation)\b.*$'
     $Info
 }
@@ -739,7 +747,7 @@ function New-Package($Path, $Set, $In) {    # makes the standard folders and ret
     $Set.Transform = if ($MstFrom) { Split-Path $MstFrom -Leaf } else { '' }
     $Template = $PSScriptRoot
     $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1'))
-    $Text = $Text.Replace('APPNAME', (Plain $Set.AppName)).Replace('MERO-Deploy-App', "MERO-Deploy-$Slug").Replace('INSTALLER', $File.Name).Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy'))
+    $Text = $Text.Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('INSTALLER', $File.Name).Replace('MERO-Deploy-App', "MERO-Deploy-$Slug").Replace('APPNAME', (Plain $Set.AppName))    # the name goes in last, so a word in it is never swapped
     foreach ($Key in 'AppName', 'Version', 'Branch', 'InstallArgs', 'UninstallArgs', 'CloseApps', 'Installer', 'Transform') {
         $Value = if ($Key -eq 'Installer') { $File.Name } else { "$($Set[$Key])".Trim() }
         $Value = Quote $Value
@@ -829,7 +837,7 @@ function Update-Package($Path, $Set) {    # a new version of the open package, w
     $New       = New-Package $Path $Set (Split-Path $OldRoot)
 
     $Keep = @{}
-    foreach ($Name in 'WarnSeconds', 'DoneSeconds', 'MaxDefers', 'WaitMinutes', 'DeferCode', 'Logo', 'WindowTitle', 'OkCodes') { if ($Lines.ContainsKey($Name)) { $Keep[$Name] = "$($Lines[$Name])" } }
+    foreach ($Name in 'WarnSeconds', 'DoneSeconds', 'MaxDefers', 'MaxMissed', 'WaitMinutes', 'DeferCode', 'Logo', 'WindowTitle', 'OkCodes') { if ($Lines.ContainsKey($Name)) { $Keep[$Name] = "$($Lines[$Name])" } }
     foreach ($Name in $Slots) { if ($OldData.ContainsKey($Name)) { $Keep[$Name] = $OldData[$Name] } }
     Write-Script (Get-ChildItem -LiteralPath $New -Filter 'MERO-Deploy-*.ps1').FullName $Keep
 
@@ -853,7 +861,7 @@ function New-RemovalPackage($Set, $In) {    # the same script, switched to only 
     foreach ($Dir in 'Package', 'Source', 'Detection', 'Output', 'Docs') { New-Item (Join-Path $Root $Dir) -ItemType Directory -Force | Out-Null }
     $Template = $PSScriptRoot
     $File = Join-Path $New "MERO-Deploy-Remove$Slug.ps1"
-    $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1')).Replace('Installs or uninstalls APPNAME.', 'Takes APPNAME off the PC.').Replace('APPNAME', (Plain $Set.AppName)).Replace('MERO-Deploy-App', "MERO-Deploy-Remove$Slug").Replace('INSTALLER', '(none needed)').Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy'))
+    $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1')).Replace('Installs or uninstalls APPNAME.', 'Takes APPNAME off the PC.').Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('INSTALLER', '(none needed)').Replace('MERO-Deploy-App', "MERO-Deploy-Remove$Slug").Replace('APPNAME', (Plain $Set.AppName))
     [IO.File]::WriteAllText($File, $Text, (New-Object Text.UTF8Encoding $true))
     $Close = @($Set.CloseApps -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ } | ForEach-Object { Quote $_ }) -join ','
     Write-Script $File @{ AppName = Quote $Set.AppName; Branch = Quote $Set.Branch; Installer = "''"; InstallArgs = "''"; UninstallArgs = Quote $Set.UninstallArgs; CloseApps = $(if ($Close) { $Close } else { "''" }); RemoveOnly = '$true'; Developer = $Set.Developer }
@@ -1886,6 +1894,7 @@ function Show-Editor {    # settings in boxes, extra steps in tabs, and the raw 
                        @('Installer', 'Installer file, in the Files folder', 'text'), @('CloseApps', 'Apps to close, such as vlc (commas for more)', 'list'),
                        @('InstallArgs', 'Silent switch for an .exe, or properties for an .msi', 'text'), @('UninstallArgs', 'Silent switch to uninstall an .exe version', 'text'),
                        @('WarnSeconds', 'Minutes to warn the user (0 = no warning)', 'minutes'), @('MaxDefers', 'Times they can defer (0 = no Defer button)', 'number'),
+                       @('MaxMissed', 'Close anyway after this many missed warnings (0 = never)', 'number'),
                        @('DoneSeconds', 'Seconds to show the finished message (0 = none)', 'number'), @('WindowTitle', 'Title of the warning window', 'text'),
                        @('Transform', 'Transform (.mst) in the Files folder, for an .msi', 'text'),
                        @('Developer', 'Developer, shown in the script header', 'plain'),
