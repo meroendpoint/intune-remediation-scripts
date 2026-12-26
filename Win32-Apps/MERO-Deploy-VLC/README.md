@@ -4,6 +4,9 @@ A simple alternative to PSAppDeployToolkit, written in plain PowerShell. One scr
 
 Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 
+> [!TIP]
+> [MERO Deploy Studio](../../MERO-Deploy-Studio) writes this script for you, checks it and wraps it for Intune.
+
 ## What it does
 
 - Installs and uninstalls from one script (`-Mode Uninstall` to remove)
@@ -38,6 +41,7 @@ It uses only standard PowerShell commands, so there is no toolkit to ship and no
 | --- | --- |
 | Install command | `powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-VLC.ps1` |
 | Uninstall command | `powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-VLC.ps1 -Mode Uninstall` |
+| Forced silent | Add `-Silent` to the end of either command |
 | Install behaviour | System |
 | Detection rule | File version of `C:\Program Files\VideoLAN\VLC\vlc.exe`, equal to or greater than the version you deploy |
 
@@ -52,6 +56,7 @@ Copy the script and change the Settings block at the top. Nothing below it needs
 | `$Version` | The version you are deploying. Blank to always install |
 | `$InstallArgs`, `$UninstallArgs` | The silent switches |
 | `$RemoveOld` | `$true` to remove every installed version before installing |
+| `$RemoveOnly` | `$true` for a package that only takes the app off |
 | `$CloseApps` | Process names to close first |
 | `$WarnSeconds` | How long the warning shows. 0 for no warning |
 | `$DoneSeconds` | How long the finished message shows. 0 for no message |
@@ -64,11 +69,11 @@ The script has a section called "Your own steps (optional)" with four empty slot
 
 ```powershell
 $BeforeInstall = {
-    Run "$PSScriptRoot\Files\VC_redist.x64.exe" '/install /quiet /norestart'
+    Run "$PSScriptRoot\Files\Prerequisite.exe" '/quiet /norestart'
 }
 ```
 
-`Run` starts a program, waits for it and stops the deployment if it fails.
+`Run` starts a program, waits for it and stops the deployment if it fails. `Copy-ToUsers`, `Set-UserReg` and `Remove-FromUsers` reach every user on the PC.
 
 ## Before you roll it out
 

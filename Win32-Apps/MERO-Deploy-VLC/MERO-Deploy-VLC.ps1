@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-    MERO Deploy - VLC media player
+    MERO Deploy - VLC media player (EXE example)
 .DESCRIPTION
-    A simple take on PSAppDeployToolkit. Installs or uninstalls VLC media
-    player: shows the user a warning window with your logo, lets them defer
-    up to 3 times, closes the app, runs the installer, checks the result and
+    A simple take on PSAppDeployToolkit. Installs or uninstalls VLC media player.
+    Shows the user a warning window with your logo, lets them defer up to 3 times, closes the app, runs the installer, checks the result and
     writes a log to C:\Windows\Logs\Software.
 
     Layout:     MERO-Deploy-VLC.ps1
@@ -12,14 +11,15 @@
                 Files\vlc-x.x.x-win64.exe
     Install:    powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-VLC.ps1
     Uninstall:  powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-VLC.ps1 -Mode Uninstall
+    Silent:     add -Silent to either command - no windows, the app is closed straight away
 .NOTES
     Company:        MERO Corporation
     Author:         MERO Endpoint
-    Date:           25/12/2026
-    Version:        1.7
+    Date:           26/12/2026
+    Version:        3.0
 #>
 
-param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install')
+param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install', [switch]$Silent)
 
 # ---- Settings ----
 $AppName       = 'VLC media player'    # name as shown in Add/Remove Programs
@@ -29,6 +29,7 @@ $InstallArgs   = '/S'                  # silent switch for an .exe installer
 $UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
 $CloseApps     = 'vlc'                 # process names to close, e.g. 'vlc','other'
 $RemoveOld     = $false                # $true = remove every installed version before installing
+$RemoveOnly    = $false                # $true = this package only takes the app off
 $WarnSeconds   = 900                   # warning shown before closing, 900 = 15 minutes (0 = no warning)
 $DoneSeconds   = 60                    # 'finished' message shown if the app was closed (0 = no message)
 $MaxDefers     = 3                     # times a user can defer (0 = no Defer button)
@@ -53,15 +54,24 @@ $AfterUninstall  = {
 }
 
 # ---- Script ----
+if ($RemoveOnly) { $Mode = 'Uninstall' }
 if ($env:PROCESSOR_ARCHITEW6432) {     # relaunch in 64-bit PowerShell
-    & "$env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe" -ExecutionPolicy Bypass -File $PSCommandPath -Mode $Mode
+    $Quiet = if ($Silent) { '-Silent' }
+    & "$env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe" -ExecutionPolicy Bypass -File $PSCommandPath -Mode $Mode $Quiet
     exit $LASTEXITCODE
+}
+
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
+    Write-Host 'Run this as administrator. Intune does that for you by running it as System.' -ForegroundColor Yellow
+    Start-Sleep 15                     # long enough to read it
+    exit 1
 }
 
 $LogDir = "$env:windir\Logs\Software"
 New-Item $LogDir -ItemType Directory -Force | Out-Null
 Start-Transcript "$LogDir\$($AppName -replace '\W','_')_$Mode.log" -Force | Out-Null
 $Code = 0
+if ($Silent) { $WarnSeconds = 0; $DoneSeconds = 0; Write-Host 'Silent - no warning, no defer, no finished message' }
 
 function Finish($ExitCode) {
     Write-Host "Finished with exit code $ExitCode"
@@ -71,10 +81,12 @@ function Finish($ExitCode) {
 
 function Run($Exe, $Arguments) {
     Write-Host "Running: $Exe $Arguments"
-    $p = Start-Process $Exe $Arguments -Wait -PassThru -WindowStyle Hidden
+    $More = if ($Arguments) { @{ ArgumentList = $Arguments } } else { @{} }
+    $p = Start-Process $Exe @More -Wait -PassThru -WindowStyle Hidden
+    if (-not $p) { Write-Host 'It could not be started'; Finish 1 }
     Write-Host "Exit code: $($p.ExitCode)"
     if ($p.ExitCode -notin $OkCodes) { Finish $p.ExitCode }
-    if ($p.ExitCode) { $script:Code = $p.ExitCode }
+    if ($p.ExitCode -in 1641, 3010) { $script:Code = $p.ExitCode }    # tell Intune a restart is needed
 }
 
 function Get-App {
@@ -85,8 +97,12 @@ function Get-App {
 
 function Remove-App {
     foreach ($App in Get-App) {
-        if ($App.WindowsInstaller -eq 1)                       { Run 'msiexec.exe' "/x $($App.PSChildName) /qn /norestart" }
-        elseif ($App.UninstallString -match '^"?(.+?\.exe)')   { Run $Matches[1] $UninstallArgs }
+        $Line = "$($App.UninstallString)"
+        if (($App.WindowsInstaller -eq 1 -or $Line -match 'msiexec') -and "$($App.PSChildName) $Line" -match '(\{[0-9A-F-]{36}\})') { Run 'msiexec.exe' "/x $($Matches[1]) /qn /norestart"; continue }
+        $Own = $UninstallArgs
+        if (-not $Own) { $Line = "$($App.QuietUninstallString)" }    # no switch set, so only use the app's own silent command
+        if ($Line -match '^"([^"]+)"\s*(.*)$' -or $Line -match '^(.+?\.exe)\s*(.*)$') { Run $Matches[1] "$($Matches[2]) $Own".Trim() }
+        else { Write-Host "No silent way to remove $($App.DisplayName). Set `$UninstallArgs"; Finish 1 }
     }
 
     $Waited = 0                        # some uninstallers carry on in the background
@@ -94,10 +110,54 @@ function Remove-App {
     if (Get-App) { Write-Host "$AppName is still installed"; Finish 1 }
 }
 
+# ---- For every user on the PC ----
+$ActiveSetup = 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\MERO-' + ($AppName -replace '\W')
+
+function Get-UserFolder {              # everyone's profile, plus Default so new users get it too
+    @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-*',
+                       'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-12-1-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.ProfileImagePath }) + "$env:SystemDrive\Users\Default" | Where-Object { Test-Path -LiteralPath $_ }
+}
+
+function Copy-ToUsers($From, $To) {    # e.g. Copy-ToUsers "$PSScriptRoot\Files\settings.ini" 'AppData\Roaming\App'
+    foreach ($User in Get-UserFolder) {
+        $Dir = New-Item "$User\$To" -ItemType Directory -Force
+        if ($Dir.Attributes -match 'ReparsePoint') { Write-Host "Skipped $Dir - it points somewhere else"; continue }
+        Copy-Item $From $Dir.FullName -Recurse -Force
+        Write-Host "Copied to $Dir"
+    }
+}
+
+function Remove-FromUsers($Path) {     # e.g. Remove-FromUsers 'AppData\Local\App'
+    foreach ($User in Get-UserFolder) {
+        if (Test-Path -LiteralPath "$User\$Path") { cmd.exe /c rd /s /q "$User\$Path"; Write-Host "Removed $User\$Path" }
+    }
+}
+
+function Set-UserReg($Key, $Name, $Value, $Type = 'String') {    # e.g. Set-UserReg 'Software\App' 'NoUpdate' 1 'DWord'
+    # Anyone signed in gets it now
+    foreach ($Sid in (Get-ChildItem 'Registry::HKEY_USERS').PSChildName -match '^S-1-(5-21|12-1)-[\d-]+$') {
+        $Path = "Registry::HKEY_USERS\$Sid\$Key"
+        if (-not (Test-Path $Path)) { New-Item $Path -Force | Out-Null }
+        Set-ItemProperty $Path $Name $Value -Type $Type
+    }
+    # Everyone else, and new users, get it once at their next sign-in (Active Setup)
+    $Kind  = if ($Type -eq 'DWord') { 'REG_DWORD' } else { 'REG_SZ' }
+    $Safe  = "$Value" -replace '"', '\"' -replace '(\\+)$', '$1$1'
+    $Setup = "$ActiveSetup-$("$Key-$Name" -replace '\W')"
+    New-Item $Setup -Force | Out-Null
+    Set-ItemProperty $Setup '(default)' "$AppName - $Name"
+    Set-ItemProperty $Setup 'StubPath' "reg.exe add `"HKCU\$Key`" /v `"$Name`" /t $Kind /d `"$Safe`" /f"
+    Set-ItemProperty $Setup 'Version' (Get-Date -Format 'yyyy,M,d,Hmm')    # a new version makes it run again
+    Write-Host "Set $Key\$Name for every user"
+}
+
+function Get-Open { if ($CloseApps -join '') { Get-Process $CloseApps -ErrorAction SilentlyContinue } }
+
 # The warning window. It runs as the logged-on user so they can see it.
 $Window = @'
 param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo, [int]$DefersLeft, [int]$Done)
-$Marker = "$PSScriptRoot\Deferred.txt"
+$Marker = "$PSScriptRoot\Answer.txt"
 function Get-Message {
     if ($Done) { return $Text }        # the 'finished' message has no countdown
     "$Text`n`nIt will close automatically in {0}:{1:00}." -f [Math]::Floor($script:Seconds / 60), ($script:Seconds % 60)
@@ -158,11 +218,12 @@ $Timer.Start()
 '@
 
 function Show-Window($Text, $Seconds, $DefersLeft = 0, $Done = 0) {    # returns true if the user deferred
-    $Dir  = "$env:ProgramData\MERO-Deploy"
+    $Dir  = "$env:ProgramData\MERO-Deploy-$([guid]::NewGuid())"
     $Task = 'MERO-Deploy-Warning'
-    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item $Dir -ItemType Directory -Force | Out-Null
-    icacls $Dir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null    # let the user's window write its answer
+    New-Item $Dir -ItemType Directory | Out-Null    # users can read this folder, and only write to the answer file
+    icacls $Dir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    Set-Content "$Dir\Answer.txt" 0
+    icacls "$Dir\Answer.txt" /grant '*S-1-5-32-545:(R,W)' | Out-Null
     Set-Content "$Dir\Warning.ps1" $Window
     if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
 
@@ -175,10 +236,10 @@ function Show-Window($Text, $Seconds, $DefersLeft = 0, $Done = 0) {    # returns
 
     Start-Sleep 3                      # wait until the window closes, the user closes the app or the time runs out
     $Waited = 3
-    while ((Get-ScheduledTask $Task).State -eq 'Running' -and ($Done -or (Get-Process $CloseApps -ErrorAction SilentlyContinue)) -and $Waited -lt ($Seconds + 10)) { Start-Sleep 1; $Waited++ }
+    while ((Get-ScheduledTask $Task).State -eq 'Running' -and ($Done -or (Get-Open)) -and $Waited -lt ($Seconds + 10)) { Start-Sleep 1; $Waited++ }
     Stop-ScheduledTask $Task -ErrorAction SilentlyContinue
 
-    $Deferred = Test-Path "$Dir\Deferred.txt"
+    $Deferred = "$(Get-Content "$Dir\Answer.txt")".Trim() -eq '1'
     Unregister-ScheduledTask $Task -Confirm:$false
     Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
     $Deferred
@@ -188,8 +249,10 @@ function Get-Ver($Text) { try { [version]($Text -replace '[^\d.]') } catch { [ve
 
 # Nothing to do if this version or newer is already installed
 if ($Mode -eq 'Install' -and $Version) {
-    $Installed = Get-App | ForEach-Object { Get-Ver $_.DisplayVersion } | Sort-Object | Select-Object -Last 1
-    if ($Installed -ge (Get-Ver $Version)) { Write-Host "$AppName $Installed is already installed - nothing to do"; Finish 0 }
+    $All       = @(Get-App | ForEach-Object { Get-Ver $_.DisplayVersion } | Sort-Object)
+    $Installed = $All | Select-Object -Last 1
+    $Leftover  = $RemoveOld -and $All.Count -gt 1 -and $All[0] -lt (Get-Ver $Version)    # an old one is still listed beside it
+    if ($Installed -ge (Get-Ver $Version) -and -not $Leftover) { Write-Host "$AppName $Installed is already installed - nothing to do"; Finish 0 }
 }
 
 # Warn the user, let them defer, then close the app
@@ -197,7 +260,7 @@ $WasOpen  = $false
 $DeferKey = "HKLM:\SOFTWARE\MERO-Deploy\$AppName"
 $Used     = [int](Get-ItemProperty $DeferKey -ErrorAction SilentlyContinue).Defers
 
-if (Get-Process $CloseApps -ErrorAction SilentlyContinue) {
+if (Get-Open) {
     $WasOpen = $true
     if ($WarnSeconds -gt 0) {
         Write-Host "$AppName is open - warning the user for $WarnSeconds seconds"
@@ -212,7 +275,7 @@ if (Get-Process $CloseApps -ErrorAction SilentlyContinue) {
             Finish $DeferCode
         }
     }
-    Get-Process $CloseApps -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Open | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 if ($Mode -eq 'Install') {
@@ -232,10 +295,16 @@ if ($Mode -eq 'Install') {
 if ($Mode -eq 'Uninstall') {
     . $BeforeUninstall
     Remove-App
+    Remove-Item "$ActiveSetup-*" -Recurse -Force -ErrorAction SilentlyContinue    # stop setting it for new users
     . $AfterUninstall
 }
 
 Remove-Item $DeferKey -ErrorAction SilentlyContinue    # done - reset the defer count
+
+# Installs made by one user, for themselves, cannot be removed from here - say so in the log
+Get-ItemProperty 'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -like "$AppName*" } |
+    ForEach-Object { Write-Host "WARNING: per-user install still here: $($_.DisplayName) $($_.DisplayVersion) in $($_.InstallLocation)" }
 
 # Tell the user it has finished, if their app was closed
 if ($WasOpen -and $DoneSeconds -gt 0) {
