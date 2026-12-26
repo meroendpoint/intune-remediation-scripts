@@ -7,7 +7,7 @@ PowerShell detection and remediation scripts for Microsoft Intune, and the Defen
 Each script goes with a write-up in our [Notes from the field](https://meroendpoint.com/notes).
 
 > [!TIP]
-> **New: [MERO Deploy Studio](MERO-Deploy-Studio), a free tool that takes you from installer to Intune package.** Pick an EXE or MSI. Studio writes the PowerShell script, checks it, tests it in Windows Sandbox, makes the `.intunewin` file and builds the remediation that removes old versions. [Download](https://meroendpoint.com/downloads/MERO-Deploy-Studio.zip) · [Full guide](https://meroendpoint.com/mero-deploy-studio) · [PDF](https://meroendpoint.com/downloads/MERO-Deploy-Studio-Guide.pdf)
+> **Updated to 6.4: [MERO Deploy Studio](MERO-Deploy-Studio), a free tool that takes you from installer to Intune package.** Pick an EXE or MSI. Studio writes the PowerShell script, checks it, tests it in Windows Sandbox, makes the `.intunewin` file and builds the remediation that removes old versions. [Download](https://meroendpoint.com/downloads/MERO-Deploy-Studio.zip) · [Full guide](https://meroendpoint.com/mero-deploy-studio) · [PDF](https://meroendpoint.com/downloads/MERO-Deploy-Studio-Guide.pdf)
 
 <a href="MERO-Deploy-Studio"><img src="assets/mero-deploy-studio.png" alt="MERO Deploy Studio showing the check results for an Intune Win32 package" width="720"></a>
 
