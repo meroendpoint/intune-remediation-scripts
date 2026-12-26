@@ -7,9 +7,11 @@ PowerShell detection and remediation scripts for Microsoft Intune, and the Defen
 Each script goes with a write-up in our [Notes from the field](https://meroendpoint.com/notes).
 
 > [!TIP]
-> **New: [MERO Deploy](Win32-Apps/MERO-Deploy-VLC), a simpler alternative to PSAppDeployToolkit.** One plain PowerShell script that warns the user with your logo, lets them defer up to 3 times, closes the app, installs or uninstalls it and tells them when it is done. [Full guide](https://meroendpoint.com/mero-deploy) · [VLC script](Win32-Apps/MERO-Deploy-VLC) · [MSI example (Node.js)](Win32-Apps/MERO-Deploy-NodeJs)
+> **New: [MERO Deploy Studio](MERO-Deploy-Studio), a free tool that takes you from installer to Intune package.** Pick an EXE or MSI. Studio writes the PowerShell script, checks it, tests it in Windows Sandbox and makes the `.intunewin` file. [Download](https://meroendpoint.com/downloads/MERO-Deploy-Studio.zip) · [Full guide](https://meroendpoint.com/mero-deploy-studio)
 
-<a href="Win32-Apps/MERO-Deploy-VLC"><img src="assets/mero-deploy-window.png" alt="MERO Deploy warning window with the MERO Endpoint logo, a countdown and Continue now and Defer buttons" width="420"></a>
+<a href="MERO-Deploy-Studio"><img src="assets/mero-deploy-studio.png" alt="MERO Deploy Studio showing the check results for an Intune Win32 package" width="720"></a>
+
+Prefer just the script? There is one example for each kind of installer: [EXE (VLC)](Win32-Apps/MERO-Deploy-VLC) and [MSI (Node.js)](Win32-Apps/MERO-Deploy-NodeJs).
 
 ## Scripts
 
@@ -19,8 +21,8 @@ Install, uninstall and detection scripts to wrap as an Intune Win32 app.
 
 | Folder | What it does | Guide |
 | --- | --- | --- |
-| [MERO-Deploy-VLC](Win32-Apps/MERO-Deploy-VLC) | MERO Deploy: a simple alternative to PSAppDeployToolkit in plain PowerShell. Warns the user with your logo, closes the app, installs or uninstalls VLC, checks the result and writes a log. Easy to reuse for other apps | [How to use it](Win32-Apps/MERO-Deploy-VLC/README.md) · [Full guide](https://meroendpoint.com/mero-deploy) |
-| [MERO-Deploy-NodeJs](Win32-Apps/MERO-Deploy-NodeJs) | MERO Deploy set up for an MSI app: the same script with the settings changed for Node.js, and old versions removed first | [How to use it](Win32-Apps/MERO-Deploy-NodeJs/README.md) |
+| [MERO-Deploy-VLC](Win32-Apps/MERO-Deploy-VLC) | **EXE example.** MERO Deploy: a simple alternative to PSAppDeployToolkit in plain PowerShell. Warns the user with your logo, closes the app, installs or uninstalls VLC, checks the result and writes a log. Easy to reuse for other apps | [How to use it](Win32-Apps/MERO-Deploy-VLC/README.md) · [Full guide](https://meroendpoint.com/mero-deploy) |
+| [MERO-Deploy-NodeJs](Win32-Apps/MERO-Deploy-NodeJs) | **MSI example.** MERO Deploy set up for an MSI app: the same script with the settings changed for Node.js, and old versions removed first | [How to use it](Win32-Apps/MERO-Deploy-NodeJs/README.md) |
 | [Replace-NodeJs](Win32-Apps/Replace-NodeJs) | Removes every installed version of Node.js, installs the MSI in the folder, and detects a version equal to or greater than the one you set. Easy to reuse for other MSI apps | [How to use it](Win32-Apps/Replace-NodeJs/README.md) |
 | [EndOfLife-DotNet](Win32-Apps/EndOfLife-DotNet) | Detects end-of-life .NET runtimes and removes the version folders left under `dotnet\shared` | [Why end-of-life .NET runtimes keep coming back](https://meroendpoint.com/notes/remove-end-of-life-dotnet-runtimes-intune) |
 | [Remove-MBAM](Win32-Apps/Remove-MBAM) | Removes every version of MDOP MBAM, including orphaned Installed apps entries, with a detection script to confirm it has gone | [How to use it](Win32-Apps/Remove-MBAM/README.md) |
