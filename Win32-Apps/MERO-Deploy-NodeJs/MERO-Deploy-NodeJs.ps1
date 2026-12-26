@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           26/12/2026
-    Version:        3.7
+    Version:        3.8
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install', [switch]$Silent)
@@ -34,8 +34,9 @@ $RemoveOld     = $true                 # $true = remove older versions before in
 $RemoveOnly    = $false                # $true = this package only takes the app off
 $WarnSeconds   = 900                   # warning shown before closing, 900 = 15 minutes (0 = no warning)
 $DoneSeconds   = 60                    # 'finished' message shown if the app was closed (0 = no message)
-$WaitMinutes   = 40                    # longest to wait for everything it runs, all together
 $MaxDefers     = 3                     # times a user can defer (0 = no Defer button)
+$MaxMissed     = 0                     # close it anyway after this many warnings nobody answered (0 = never)
+$WaitMinutes   = 40                    # longest to wait for everything it runs, all together
 $DeferCode     = 1602                  # exit code returned to Intune when the user defers
 $Logo          = 'Logo.png'            # logo on the warning window, beside this script ('' = none)
 $WindowTitle   = 'Software update'     # title of the warning window
@@ -109,7 +110,8 @@ function Run($Exe, $Arguments) {
         if ($p.HasExited) {
             if (-not $Left) { break }
             if (-not $Ended) { $Ended = Get-Date }
-            if (((Get-Date) - $Ended).TotalMinutes -ge 10 -or (Get-Date) -ge $Until) { Write-Host "Carried on, but these are still running: $($Left.Name -join ', ')"; break }
+            $Most = if ($Left.Name -match 'setup|install|msiexec|unins|\.tmp$') { 10 } else { 1 }    # minutes. A helper or updater left running is not worth waiting for
+            if (((Get-Date) - $Ended).TotalMinutes -ge $Most -or (Get-Date) -ge $Until) { Write-Host "Carried on, but these are still running: $($Left.Name -join ', ')"; break }
         }
         elseif ((Get-Date) -ge $Until) { Write-Host "Not finished after $WaitMinutes minutes, so it may be waiting for a click. It is still running: $($p.Id) $Exe"; Finish 1460 }
         Start-Sleep 2
@@ -121,9 +123,9 @@ function Run($Exe, $Arguments) {
 }
 
 # ---- Matching (Studio puts these two in the detection and remediation scripts too) ----
-function Get-Ver($Text) {              # the first version number in some text, always with four parts so 3.0 and 3.0.0.0 are the same
+function Get-Ver($Text) {              # the first version number in some text, as four parts padded with zeros. That way 3.0 is the same as 3.0.0.0, and a part of any length compares correctly
     $Part = @(if ("$Text" -replace ',\s*', '.' -match '\d+(\.\d+)*') { $Matches[0] -split '\.' }) + 0, 0, 0, 0
-    try { [version]($Part[0..3] -join '.') } catch { [version]'0.0.0.0' }
+    -join ($Part[0..3] | ForEach-Object { "$_".TrimStart('0').PadLeft(40, '0') })
 }
 
 function Test-AppName($One, $Name, $Branch) {    # is this Add or Remove Programs entry the app? Only a version, (x64) and the like may follow the name. If in doubt, it is not
@@ -217,11 +219,11 @@ function Set-UserReg($Key, $Name, $Value, $Type = 'String') {    # e.g. Set-User
     }
     # Everyone else, and new users, get it once at their next sign-in (Active Setup)
     $Kind  = if ($Type -eq 'DWord') { 'REG_DWORD' } else { 'REG_SZ' }
-    $Safe  = "$Value" -replace '"', '\"' -replace '(\\+)$', '$1$1'
+    $K, $N, $V = "HKCU\$("$Key".Trim('\'))", "$Name", "$Value" | ForEach-Object { $_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1' }    # so quotes and backslashes arrive as typed
     $Setup = "$ActiveSetup-$("$Key-$Name" -replace '\W')"
     New-Item $Setup -Force | Out-Null
     Set-ItemProperty $Setup '(default)' "$AppName - $Name"
-    Set-ItemProperty $Setup 'StubPath' "reg.exe add `"HKCU\$Key`" /v `"$Name`" /t $Kind /d `"$Safe`" /f"
+    Set-ItemProperty $Setup 'StubPath' "reg.exe add `"$K`" /v `"$N`" /t $Kind /d `"$V`" /f"
     Set-ItemProperty $Setup 'Version' (Get-Date -Format 'yyyy,M,d,Hmm')    # a new version makes it run again
     Write-Host "Set $Key\$Name for every user"
 }
@@ -230,7 +232,9 @@ function Get-Open { if ($CloseApps -join '') { Get-Process $CloseApps -ErrorActi
 
 # The warning window. It runs as the logged-on user so they can see it.
 $Window = @'
-param([string]$Title, [string]$Text, [int]$Seconds, [string]$Logo, [int]$DefersLeft, [int]$Done)
+$Say = Import-Clixml "$PSScriptRoot\Message.xml"
+$Title, $Text, $Logo = $Say.Title, $Say.Text, "$PSScriptRoot\Logo.png"
+[int]$Seconds, [int]$DefersLeft, [int]$Done = $Say.Seconds, $Say.DefersLeft, $Say.Done
 $Marker = "$PSScriptRoot\Answer.txt"
 function Get-Message {
     if ($Done) { return $Text }        # the 'finished' message has no countdown
@@ -300,10 +304,11 @@ function Show-Window($Text, $Seconds, $DefersLeft = 0, $Done = 0) {    # returns
     Set-Content "$Dir\Answer.txt" 0
     icacls "$Dir\Answer.txt" /grant '*S-1-5-32-545:(R,W)' | Out-Null
     Set-Content "$Dir\Warning.ps1" $Window
+    @{ Title = $WindowTitle; Text = $Text; Seconds = $Seconds; DefersLeft = $DefersLeft; Done = $Done } | Export-Clixml "$Dir\Message.xml"    # in a file, so a quote in the app name cannot break the command
     if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
 
     # conhost --headless stops a console window flashing up before the warning
-    $Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`" -Title `"$WindowTitle`" -Text `"$Text`" -Seconds $Seconds -Logo `"$Dir\Logo.png`" -DefersLeft $DefersLeft -Done $Done"
+    $Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`""
     $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545'    # the logged-on user
     $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
@@ -325,10 +330,11 @@ if (-not "$AppName".Trim()) { Write-Host 'AppName is blank, so nothing was chang
 # Nothing to do if this version or newer is already installed
 if ($Mode -eq 'Install' -and $Version) {
     $Want      = Get-Ver $Version
-    $All       = @(Get-App | ForEach-Object { Get-Ver $_.DisplayVersion } | Sort-Object)
-    $Installed = $All | Select-Object -Last 1
-    $Leftover  = $RemoveOld -and $Installed -eq $Want -and $All[0] -lt $Want    # an old one is still listed beside this exact version, so clear both and install again
-    if ($Installed -ge $Want -and -not $Leftover) { Write-Host "$AppName $Installed is already installed - nothing to do$(if ($All[0] -lt $Want) { ". An older one is still listed too: $($All[0])" })"; Finish 0 }
+    $All       = @(Get-App | Sort-Object { Get-Ver $_.DisplayVersion })
+    $Installed = if ($All) { Get-Ver $All[-1].DisplayVersion }
+    $Older     = $All -and (Get-Ver $All[0].DisplayVersion) -lt $Want
+    $Leftover  = $RemoveOld -and $Installed -eq $Want -and $Older    # an old one is still listed beside this exact version, so clear both and install again
+    if ($All -and $Installed -ge $Want -and -not $Leftover) { Write-Host "$AppName $($All[-1].DisplayVersion) is already installed - nothing to do$(if ($Older) { ". An older one is still listed too: $($All[0].DisplayVersion)" })"; Finish 0 }
 }
 
 # Make sure the new one is here before anything is closed or removed
@@ -361,8 +367,11 @@ if (Get-Open) {
             $Missed = 1 + [int](Get-ItemProperty $DeferKey -ErrorAction SilentlyContinue).Missed
             if (-not (Test-Path $DeferKey)) { New-Item $DeferKey -Force | Out-Null }
             Set-ItemProperty $DeferKey Missed $Missed
-            Write-Host "WARNING: the warning was not shown, or closed without an answer, so $AppName was left open. Times so far: $Missed"
-            Finish $DeferCode
+            if ($MaxMissed -le 0 -or $Missed -lt $MaxMissed) {
+                Write-Host "WARNING: the warning was not shown, or closed without an answer, so $AppName was left open. Times so far: $Missed"
+                Finish $DeferCode
+            }
+            Write-Host "WARNING: nobody answered $Missed warnings, so $AppName is being closed"
         }
         if ($Answer -eq 'Deferred' -and $Left -gt 0) {
             if (-not (Test-Path $DeferKey)) { New-Item $DeferKey -Force | Out-Null }
@@ -381,6 +390,7 @@ if ($Mode -eq 'Install') {
 
     $LogKind = if ((Hide-Secret $InstallArgs) -ne $InstallArgs) { '/le' } else { '/l*v' }    # the full MSI log would show a password or key, so then log errors only
     $Mst = if ($Transform) { 'TRANSFORMS="{0}\Files\{1}"' -f $PSScriptRoot, $Transform }
+    if ($File.Extension -eq '.msi' -and $InstallArgs -match '^\s*[/-]') { Write-Host "Ignored InstallArgs '$(Hide-Secret $InstallArgs)'. An .msi takes NAME=value settings, not switches" }
     if ($File.Extension -eq '.msi') { Run 'msiexec.exe' "/i `"$($File.FullName)`" $Mst $(if ($InstallArgs -notmatch '^\s*[/-]') { $InstallArgs }) /qn /norestart $LogKind `"$LogDir\$($AppName -replace '\W','_')_msi.log`"" }
     else                            { Run $File.FullName $InstallArgs }
 
