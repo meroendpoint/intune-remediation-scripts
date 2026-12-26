@@ -35,10 +35,17 @@ Choose **More > Make old version remediation**. Studio writes `Detect.ps1`, `Rem
 
 - They start in report only, so nothing changes until you set `$ReportOnly` to `$false`
 - They leave a PC alone until it has the new version
-- They leave it alone if the old and new versions share a folder, because removing the old one could break the new one
+- They leave it alone if the old and new versions share a folder, or if Windows does not say which folder one of them is in, because removing the old one could break the new one
+- They match the exact app name, so removing old Firefox does not touch Firefox ESR
 - They wait if the app is open, and try again at the next run
 
 Remediations need a licence that includes them, such as Windows Enterprise E3 or E5.
+
+## How apps are matched
+
+The app name must be the full name shown in Add or Remove Programs. Only a version, `(x64)` and the like may follow it, so `Python` matches `Python 3.12.4 (64-bit)` but not `Python Launcher`, and `Contoso` does not match `Contoso (Preview)` or `Contoso 365`. If in doubt, it leaves the app alone.
+
+Some apps are meant to have several versions side by side, such as .NET, Python and Java. For those, Studio fills in **Keep to one release line**, such as `8.0 x64`, and the package leaves every other line alone. With an architecture in it, only entries that say `x64` or `64-bit` count.
 
 ## How to start
 
@@ -73,6 +80,33 @@ Studio itself never installs your app on your own PC. Only the `Install.cmd` it 
 
 To use your own naming standard, change the `$NameFormat` line near the top of `Template\MERO-Deploy-Studio.ps1`.
 
+## If the user does not answer
+
+The app is only closed when the user presses Continue or the countdown ends, or when nobody is signed in. If the window cannot open, or closes without an answer, the app is left open, the script returns 1602 and Intune tries again later. If a PC keeps doing this, the log says how many times.
+
+`-Silent` is different: it closes the app straight away, with no warning. Only use it where that is safe.
+
+Allow for the whole job in Intune. A 15 minute warning and a 40 minute limit leave little of its default 60 minutes, so raise the installation time or lower one of them.
+
+## What changed in 6.4
+
+**Important: stop using packages made with Studio 6.0 or earlier.** They could remove other apps whose names start the same way, such as .NET 6 when you deployed .NET 8. Each package carries its own copy of the script, so open each one and choose **More > Update to a new version**, with the same installer. Make removal packages and remediations again.
+
+- Fixed: only the exact app name is matched now, followed by nothing but a version, `(x64)` and the like. `Contoso (Preview)` and `Contoso 365` no longer count as `Contoso`
+- Fixed: a newer version, or a newer build of the same version, is never removed or replaced with an older one
+- Fixed: the installer is checked before anything is closed or removed
+- Fixed: the app is left open if the warning window cannot open, or closes without an answer
+- Fixed: a blank app name now stops the script
+- Fixed: an install that changed nothing, or that Intune would not detect, is reported as failed
+- Fixed: the every user steps cannot follow a link a user has made to another folder
+- New: **Keep to one release line** for .NET, Python, Java and Visual C++. A package that would remove every older version is stopped
+- New: Check package compares `Detect.ps1` with the script, and fails packages that carry an older script
+- New: `$WaitMinutes`, one time limit for everything the package runs, and a 20 minute limit for each uninstall in a remediation
+- New: passwords and licence keys are kept out of logs and reports
+- New: a warning before an update drops lines you changed by hand
+- Changed: if several files match `$Installer`, the script stops
+- Changed: older versions are only removed first when `$Version` is set
+
 ## What changed in 6.0
 
 - New: old version remediation for Intune Remediations
@@ -84,4 +118,4 @@ To use your own naming standard, change the `$NameFormat` line near the top of `
 
 ## Before you roll it out
 
-Studio is new. Its checks catch common mistakes, but they cannot prove an install works. Use the Sandbox test, then a pilot group.
+Studio is new. The Sandbox test runs silently as an administrator, so it does not test the warning window, deferrals or running as System. Its checks catch common mistakes, but they cannot prove an install works. Use the Sandbox test, then a pilot group.
