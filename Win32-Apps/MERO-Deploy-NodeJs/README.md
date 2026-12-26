@@ -4,6 +4,9 @@
 
 Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 
+> [!TIP]
+> [MERO Deploy Studio](../../MERO-Deploy-Studio) writes this script for you, checks it and wraps it for Intune.
+
 ## What is different from the VLC script
 
 | Setting | Value | Why |
@@ -25,6 +28,7 @@ Full guide: [meroendpoint.com/mero-deploy](https://meroendpoint.com/mero-deploy)
 | --- | --- |
 | Install command | `powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-NodeJs.ps1` |
 | Uninstall command | `powershell.exe -ExecutionPolicy Bypass -File MERO-Deploy-NodeJs.ps1 -Mode Uninstall` |
+| Forced silent | Add `-Silent` to the end of either command |
 | Install behaviour | System |
 | Detection rule | File version of `C:\Program Files\nodejs\node.exe`, equal to or greater than the version you deploy |
 
