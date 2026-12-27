@@ -82,54 +82,51 @@ To use your own naming standard, change the `$NameFormat` line near the top of `
 
 ## If the user does not answer
 
-The app is only closed when the user presses Continue or the countdown ends, or when nobody is signed in. If the window cannot open, or closes without an answer, the app is left open, the script returns 1602 and Intune tries again later. If a PC keeps doing this, the log says how many times. To close the app anyway after a number of missed warnings, set `$MaxMissed`. It is off to start with, because unsaved work would be lost.
+The app is only closed when the user presses Continue or the countdown ends, or when nobody is signed in. If the window cannot open, or closes without an answer, the app is left open, the script returns 1602 and Intune tries again later. If a PC keeps doing this, the log says how many times. There is no limit unless you set `$MaxMissed` (Edit script), which closes the app anyway after that many.
+
+Only the people who have the app open are asked, each in their own window that nobody else can answer. If two people have it open, it is closed when both have pressed Continue or run out of time. If either defers or does not answer, it is left open for both. If the script cannot tell who has it open, it asks anyone signed in, as before.
 
 `-Silent` is different: it closes the app straight away, with no warning. Only use it where that is safe.
 
 Allow for the whole job in Intune. A 15 minute warning and a 40 minute limit leave little of its default 60 minutes, so raise the installation time or lower one of them.
 
-## What changed in 6.5
+## What runs as System, and what does not
 
-**Update every package made with Studio 6.4 or earlier.** Each package carries its own copy of the script, so open each one and choose **More > Update to a new version**, with the same installer. Make removal packages and remediations again. The ones made with 6.0 or earlier matter most: stop using those now.
+- Files in a user's profile are copied and removed by that user, never by System. Anyone signed in gets it straight away. Everyone else gets it at their next sign-in, so a profile nobody signs in to is not cleaned up
+- `Remove-Folder` and `Copy-ToFolder` stop if ordinary users can change the folder or one above it, and say so in the log
+- An app's .exe uninstaller only runs if nobody but Windows and administrators can change it, its folder and every folder above. The same goes for any script, .dll or program named in its uninstall command, and one named without a full path is refused. If not, the package stops before it closes or removes anything
+- The logs in `C:\Windows\Logs\Software` that these scripts write can only be read by administrators
+- In those logs, the check report and the recipe, every value on a command line is hidden as `***` unless it is known to be harmless: a common switch such as `/S` or `/qn`, a common setting such as `INSTALLLEVEL=3`, a setting in capitals that is yes, no, true, false, 0 or 1, a full path, or a product code. So a password or key does not show, whatever it is called. It is still inside the package, where anyone who has the package can read it
+- An .msi only gets its own log when nothing is hidden and there is no transform, because Windows writes every setting into that log. To get it anyway while you test, set `$FullMsiLog` to `$true`
 
-- Fixed: a very long number in a version, such as `5.0.202612260101`, was read as zero. With `$RemoveOld` on, that could remove a newer app
-- Fixed: a quote in the app name or window title no longer stops the warning opening
-- Fixed: `Set-UserReg` handles quotes and backslashes for people who sign in later, too
-- Fixed: a blank setting such as `NAME=""` takes that setting out of a transform
-- Fixed: a blank silent switch in the winget catalogue is no longer mixed up with the next line
-- Fixed: Studio still works if `Known apps.csv` is missing, and words such as TODAY in an app name are left as they are
-- New: `$MaxMissed` closes the app after a number of warnings nobody answered. It is off unless you set it, because unsaved work would be lost
-- Changed: a helper left running by an installer holds things up for 1 minute, not 10
-- Changed: the log says when switches meant for an EXE are ignored for an MSI
-- Changed: a stricter check that Microsoft signed the wrapping tool
+Keep Studio and your packages in a folder that only you and administrators can change. Check package warns if other people can.
 
-## What changed in 6.4
+## What changed in 6.9
 
-**Important: stop using packages made with Studio 6.0 or earlier.** They could remove other apps whose names start the same way, such as .NET 6 when you deployed .NET 8. Each package carries its own copy of the script, so open each one and choose **More > Update to a new version**, with the same installer. Make removal packages and remediations again.
+**Stop using packages made with 6.5 or earlier. Check package fails them.** The older script could let an ordinary user take over a PC, because it ran an app's uninstaller as System without checking who could change it. Each package carries its own copy of the script, so open each one and choose **More > Update to a new version**, with the same installer. Make removal packages and remediations again.
 
-- Fixed: only the exact app name is matched now, followed by nothing but a version, `(x64)` and the like. `Contoso (Preview)` and `Contoso 365` no longer count as `Contoso`
-- Fixed: a newer version, or a newer build of the same version, is never removed or replaced with an older one
-- Fixed: the installer is checked before anything is closed or removed
-- Fixed: the app is left open if the warning window cannot open, or closes without an answer
-- Fixed: a blank app name now stops the script
-- Fixed: an install that changed nothing, or that Intune would not detect, is reported as failed
-- Fixed: the every user steps cannot follow a link a user has made to another folder
-- New: **Keep to one release line** for .NET, Python, Java and Visual C++. A package that would remove every older version is stopped
-- New: Check package compares `Detect.ps1` with the script, and fails packages that carry an older script
-- New: `$WaitMinutes`, one time limit for everything the package runs, and a 20 minute limit for each uninstall in a remediation
-- New: passwords and licence keys are kept out of logs and reports
-- New: a warning before an update drops lines you changed by hand
-- Changed: if several files match `$Installer`, the script stops
-- Changed: older versions are only removed first when `$Version` is set
+Safer when it runs as System
 
-## What changed in 6.0
+- An uninstaller is only run if just Windows and administrators can change it, every folder above it and anything it runs. If not, the script stops and says so
+- Folder deletes and copies cannot be redirected by a user. Files for a profile are copied and removed as that person, never as System
+- Only the people who have the app open get the warning, and only they can answer it
+- Check package notices if an installer or a file you added with a step was swapped later, and warns if other people can change the folder Studio or the package is in
 
-- New: old version remediation for Intune Remediations
-- New: MST transforms, and checks that read inside the MSI
-- New: the check results show the exact install and uninstall commands
-- New: `Install.cmd` and `Uninstall.cmd` in every package, and a Developer line in the script header
-- New: silent switch lookup in the winget catalogue, and unpacking of self-extracting installers
-- Fixed: the administrator check in script 3.0. It stopped with exit code 1 even when run as administrator. **If you made packages with Studio 5.2, open each one and choose More > Update to a new version, with the same installer**
+Private things stay private
+
+- Logs, reports and the recipe hide every value unless it is known to be harmless. Only administrators can read the logs
+- An `.msi` with a transform, or with a setting Studio does not know, gets no `.msi` log, because Windows could write a key there. New: set `$FullMsiLog` to `$true` while you test to get the log anyway
+- A transform beside an `.msi` is only used if you ask for it
+- The Sandbox test asks before it allows the internet, and does not share your clipboard
+
+Other fixes
+
+- Studio will not make a .NET, Python or Java package that removes every older version. Set the release line, such as `8.0 x64`, or leave old versions alone
+- Deferrals are counted when the app name has a square bracket in it
+- `Remove-Folder` works on another drive, such as `D:\App`
+- Studio says so if part of an `.msi` could not be read
+
+Not tested yet: two people signed in at once, and running as System from Intune. Try each package on a test PC, then a pilot group.
 
 ## Before you roll it out
 
