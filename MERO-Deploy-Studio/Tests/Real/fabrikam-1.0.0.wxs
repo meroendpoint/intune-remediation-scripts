@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Fabrikam Viewer" Language="1033" Version="1.0.0" Manufacturer="Fabrikam" UpgradeCode="6f2a7c1e-3b0d-4c58-9a41-5d7e2f8b9c10">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" />
+    <Media Id="1" Cabinet="a.cab" EmbedCab="yes" />
+    <Upgrade Id="6f2a7c1e-3b0d-4c58-9a41-5d7e2f8b9c10">
+      <UpgradeVersion Minimum="0.0.0" Maximum="1.0.0" IncludeMinimum="yes" IncludeMaximum="no" Property="OLDER" />
+    </Upgrade>
+    <Property Id="THEME" Value="light" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Fabrikam Viewer">
+          <Component Id="Main" Guid="0b6d3f52-8e17-4a9c-b2d4-7c1e5a9f3d21" Win64="yes">
+            <File Id="Readme" Source="readme.txt" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Fabrikam\Viewer" Name="Theme" Type="string" Value="[THEME]" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="All" Level="1"><ComponentRef Id="Main" /></Feature>
+    <InstallExecuteSequence><RemoveExistingProducts After="InstallInitialize" /></InstallExecuteSequence>
+  </Product>
+</Wix>
