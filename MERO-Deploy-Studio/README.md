@@ -17,7 +17,7 @@
 | Test in Sandbox | Installs and uninstalls it in a throwaway copy of Windows |
 | Wrap for Intune | Makes the `.intunewin` with Microsoft's own tool, with the check report and Intune details beside it |
 | Add to Intune | Every setting to type into Intune, each with a copy button, and the **Recipe**: a handover document with your company logo |
-| More | Update a package to a new version, make a removal package, test an upgrade, extract a self-extracting `.exe`, edit an MSI's properties, add or make an MST transform, make Intune Remediations scripts |
+| More | Update a package to a new version, make a removal package, test an upgrade, extract a self-extracting `.exe`, edit an MSI's properties, add or make an MST transform, make Intune Remediations scripts, remember an app's switches, Help (F1) and About |
 
 ## MSI files and MST transforms
 
@@ -72,7 +72,7 @@ powershell.exe -ExecutionPolicy Bypass -File Template\MERO-Deploy-Studio.ps1 -Fo
 
 - Windows 10 or 11 with Windows PowerShell 5.1, which is built in
 - Windows Sandbox (Pro or Enterprise), for the test button only
-- Internet access the first time you wrap, and to look up a silent switch in the winget catalogue. Studio asks before it downloads the Microsoft Win32 Content Prep Tool, and checks Microsoft signed it
+- Internet access the first time you wrap. Studio asks before it downloads the Microsoft Win32 Content Prep Tool, and checks Microsoft signed it
 
 Studio itself never installs your app on your own PC. Only the `Install.cmd` it makes in each package does that, when you double-click it. Studio does not sign in to Intune and does not send your packages anywhere.
 
@@ -83,7 +83,10 @@ Studio itself never installs your app on your own PC. Only the `Install.cmd` it 
 | `MERO-Deploy-Studio.cmd` | Double-click this the first time. It then moves into `Template` and leaves a shortcut |
 | `Template\MERO-Deploy-Studio.ps1` | Studio itself |
 | `Template\MERO-Deploy-App.ps1` | The deployment script every new package starts from |
-| `Template\Known apps.csv` | Names and switches for common apps. Add your own |
+| `Template\Known apps.csv` | Names and switches for common apps. Add your own, and keep a copy, because a new Studio comes with its own |
+| `Template\Winget apps.csv` | About 200 more, taken from Microsoft's winget catalogue in December 2026. Not all tried, so test them first |
+| `Template\My apps.csv` | The apps you told Studio to remember. Made the first time you use **Remember this app**. Copy it across to each new Studio |
+| `Template\Help.html` | The help page. Press F1 in Studio, or open it yourself. Works offline |
 | `Template\Logo.png`, `Studio.ico` | The sample logo and the icon |
 
 The tests are in the [GitHub repository](https://github.com/meroendpoint/intune-remediation-scripts/tree/main/MERO-Deploy-Studio), not in the download:
@@ -117,6 +120,35 @@ Allow for the whole job in Intune. A 15 minute warning and a 40 minute limit lea
 - An .msi only gets its own log when nothing is hidden and there is no transform, because Windows writes every setting into that log
 
 Keep Studio and your packages in a folder that only you and administrators can change. Check package warns if other people can.
+
+## What changed in 7.7
+
+Packages made with 6.9 to 7.6 are still safe and need nothing done. If 7.6 said a package has an older script, 7.7 puts that right.
+
+- Fixed: 7.6 failed good packages made with 6.9 to 7.5 as an older script, and would not wrap them
+- New: **Remember this app**. Once a package works, Studio keeps its switches in My apps.csv and fills them in next time. Yours win over the lists that come with Studio
+- New: **Go back to this version if a newer one is installed**, a tick box in Edit script. It is off by default
+- New: pick an app on this PC to fill in the removal package form
+- New: Help (F1) and About, in the More menu
+- New: older versions of QGIS, MySQL Workbench and MongoDB are found, even with extra words in their names
+- New: 25 more apps in the list
+- Changed: **Look up switch** tells you the switch it found, and why, before it opens the page
+- Changed: tidier buttons in the warning window
+- Changed: on the start page, the jobs that need no package are in a card, each with a line saying what it does
+- Changed: short animations. The line along the top fills in orange as the package gets further, a new result grows into place, and pages and buttons change gently. There are none if animation is turned off in Windows
+
+## What changed in 7.6
+
+Packages made with 6.9 to 7.5 are still safe and need nothing done. **More > Update to a new version** gives them the clearer messages below.
+
+- New: a list of about 200 common apps, so Studio fills in more silent switches by itself. They come from Microsoft's winget catalogue, and Check package marks them to be tested first. Your own Known apps.csv wins over it
+- New: Check package warns when an installer can install just for one person or for everyone and the install box does not say which, and when an installer is only made for one user
+- New: if an install only went on for one user, the log says so and what to add. Before, it only said the app was not found
+- New: Check package and the log say when a program has nearly the same name but was not matched
+- New: Anaconda is known, with its all users switch
+- Fixed: older versions of Anaconda were not removed, because their names have the Python version in them
+- Changed: **Look up switch** opens the right page in your browser, for you to copy the switch across. Studio no longer runs winget or downloads the page itself, because antivirus can take that for something harmful
+- Changed: if a Studio file has gone missing, the message says to look in your antivirus quarantine
 
 ## What changed in 7.5
 

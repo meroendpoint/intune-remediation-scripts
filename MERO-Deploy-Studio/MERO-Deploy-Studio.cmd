@@ -21,6 +21,7 @@ echo.
 echo   If you opened this from inside the zip, close it, right-click the zip,
 echo   choose Extract All, and run it from the extracted folder.
 echo   If you moved it, move the whole MERO-Deploy-Studio folder together.
+echo   If your antivirus has just shown a warning, look in its quarantine.
 echo.
 pause
 exit
