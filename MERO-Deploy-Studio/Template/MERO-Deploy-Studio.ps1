@@ -9,6 +9,7 @@
     Removal package:  takes an app off, with nothing to install
     Check:            finds problems and says how to fix them
     Edit script:      change the settings and add common steps without writing code
+    MSI properties:   change what an .msi installs with, and save it in an .mst
     Test in Sandbox:  installs and uninstalls it in a throwaway Windows
     Wrap for Intune:  makes the .intunewin file with Microsoft's own tool
     Recipe:           a handover document with the MERO logo and yours
@@ -36,7 +37,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           27/12/2026
-    Version:        7.4
+    Version:        7.5
 #>
 
 param([string]$Folder, [string]$Report)
@@ -112,10 +113,14 @@ function Test-MsiTransform([string]$Path, [string]$Mst) {    # true if the .mst 
     } catch { $false } finally { Close-Com $Db, $Msi }
 }
 
-function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [string]$Base) {    # makes an .mst that holds settings such as 'INSTALLLEVEL=3 INSTALLDIR="C:\App"'. $Base = an .mst to add them to
-    $Pairs = [regex]::Matches($Settings, '(?<!\w)([A-Z][A-Z0-9_]*)=("[^"]*"|\S+)')
-    if (-not $Pairs.Count) { throw 'There are no NAME=value settings to put in a transform. Put some in the install box first (Edit script), such as INSTALLLEVEL=3.' }
-    if ($Settings.Contains("'")) { throw "A value with a ' in it cannot go in a transform." }
+$MsiPair = '(?<!\w)([A-Z][A-Z0-9_]*)=("[^"]*"|\S+)'    # one NAME=value in the install box
+
+function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [string]$Base, $Change, $Drop) {    # makes an .mst that holds settings such as 'INSTALLLEVEL=3 INSTALLDIR="C:\App"', or the names and values in $Change. $Base = an .mst to add them to. $Drop = shortcuts to leave out
+    if ($null -eq $Change) {
+        $Change = @{}
+        foreach ($Pair in [regex]::Matches($Settings, $MsiPair)) { $Change[$Pair.Groups[1].Value] = $Pair.Groups[2].Value.Trim('"') }
+        if (-not $Change.Count) { throw 'There are no NAME=value settings to put in a transform. Put some in the install box first (Edit script), such as INSTALLLEVEL=3.' }
+    }
     $Copy = Join-Path $env:TEMP "MERO-$([guid]::NewGuid()).msi"
     $Made = [IO.Path]::ChangeExtension($Copy, '.mst')
     Copy-Item -LiteralPath $Path $Copy
@@ -130,21 +135,32 @@ function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [strin
         $Msi = New-Object -ComObject WindowsInstaller.Installer
         $New = & $Call $Msi 'OpenDatabase' @($Copy, 1)    # 1 = open it to change
         if ($Base) { [void](& $Call $New 'ApplyTransform' @($Base, 63)) }    # keep what it already changes
-        foreach ($Pair in $Pairs) {
-            $Name = $Pair.Groups[1].Value
-            $Value = $Pair.Groups[2].Value.Trim('"')
-            foreach ($Sql in ('DELETE FROM `Property` WHERE `Property` = ''{0}''' -f $Name), ('INSERT INTO `Property` (`Property`, `Value`) VALUES (''{0}'', ''{1}'')' -f $Name, $Value) | Select-Object -First $(if ($Value) { 2 } else { 1 })) {    # NAME="" takes the setting out. An .msi cannot hold a blank one
-                $View = & $Call $New 'OpenView' $Sql
-                [void](& $Call $View 'Execute' $null)
-                [void](& $Call $View 'Close' $null)
-            }
+        $Ask = {
+            param($Sql, $Words)    # each ? in $Sql is filled from $Words, so a value can hold any character
+            $Row = & $Call $Msi 'CreateRecord' @(, @($Words).Count)
+            for ($i = 1; $i -le @($Words).Count; $i++) { [void]$Row.GetType().InvokeMember('StringData', 'SetProperty', $null, $Row, [object[]]($i, [string]@($Words)[$i - 1])) }
+            $View = & $Call $New 'OpenView' $Sql
+            [void](& $Call $View 'Execute' @(, $Row))
+            [void](& $Call $View 'Close' $null)
+            Close-Com $View, $Row
         }
+        foreach ($Name in $Change.Keys) {
+            & $Ask 'DELETE FROM `Property` WHERE `Property` = ?' @($Name)
+            if ("$($Change[$Name])") { & $Ask 'INSERT INTO `Property` (`Property`, `Value`) VALUES (?, ?)' @($Name, $Change[$Name]) }    # a blank one takes the setting out. An .msi cannot hold a blank one
+        }
+        foreach ($Name in $Drop | Where-Object { $_ }) { & $Ask 'DELETE FROM `Shortcut` WHERE `Shortcut` = ?' @($Name) }
         [void](& $Call $New 'Commit' $null)
         $Old = & $Call $Msi 'OpenDatabase' @($Path, 0)
-        if (-not (& $Call $New 'GenerateTransform' @($Old, $Made))) { throw 'The .msi already has those settings, so there is nothing to put in a transform.' }
+        if (-not (& $Call $New 'GenerateTransform' @($Old, $Made))) { throw 'The .msi already has those settings, so there is nothing to put in a transform. To stop using one, clear the Transform box in Edit script.' }
         [void](& $Call $New 'CreateTransformSummaryInfo' @($Old, $Made, 0, 0))
         $View = $New = $Old = $Msi = $null
         [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        # Read it back before it is used. Some .msi files are faulty inside, and changing one setting then wipes another
+        $Want = Get-MsiProperty $Path $Base
+        foreach ($Name in $Change.Keys) { if ("$($Change[$Name])") { $Want[$Name] = "$($Change[$Name])" } else { $Want.Remove($Name) } }
+        $Got  = Get-MsiProperty $Path $Made
+        $Bad  = @(@($Want.Keys) + @($Got.Keys) | Sort-Object -Unique | Where-Object { $Want[$_] -cne $Got[$_] })
+        if ($Bad) { throw "Not saved. This .msi has a fault inside it, so these changes would also have altered $($Bad -join ', '). Put the settings in the install box instead, or ask the vendor for a new .msi." }
         Copy-Item -LiteralPath $Made $Mst -Force -ErrorAction Stop
     }
     finally {
@@ -152,6 +168,52 @@ function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [strin
         [GC]::Collect(); [GC]::WaitForPendingFinalizers()    # lets go of the copy so it can be deleted
         Remove-Item -LiteralPath $Copy, $Made -Force -ErrorAction SilentlyContinue
     }
+}
+
+$MsiLocked = 'ProductCode', 'ProductVersion', 'ProductName', 'ProductLanguage', 'UpgradeCode'    # who the app is. Changing one breaks detection, updates or the uninstall
+$UpdateOn  = '^((ENABLE_?|ALLOW_?)?(AUTO(MATIC)?_?(SOFTWARE_?)?UPDATES?|UPDATE_?CHECK(ER)?|CHECK_?(FOR_?)?UPDATES?|AUTO_?UPDATE_?CHECK)(_?ENABLED)?|(ENABLE|ALLOW)_?UPDATES?)$'    # names that vendors give the setting, 0 = off
+$UpdateOff = '^((DISABLE|NO|SKIP)_?(AUTO(MATIC)?_?)?(SOFTWARE_?)?UPDATES?(_?CHECK)?S?|DISABLE_?CHECK_?(FOR_?)?UPDATES?)$'                                                      # and the ones that work the other way, 1 = off
+
+function New-Names { New-Object Collections.Hashtable ([StringComparer]::Ordinal) }    # to an .msi, InstallDir and INSTALLDIR are two different names
+
+function Get-MsiProperty($Path, $Mst) {    # the Property table, as names and values
+    $All = New-Names
+    Get-MsiRows $Path 'SELECT `Property`, `Value` FROM `Property`' 2 $Mst | ForEach-Object { $All[$_[0]] = $_[1] }
+    $All
+}
+
+function Get-MsiDesktop($Path, $Mst) {    # the shortcuts it puts on the desktop
+    $Desk = @{}
+    $Dirs = @(Get-MsiRows $Path 'SELECT `Directory`, `Directory_Parent` FROM `Directory`' 2 $Mst)
+    foreach ($One in $Dirs) { if ($One[0] -cmatch '^DesktopFolder(\.|$)') { $Desk[$One[0]] = $true } }
+    do { $More = @($Dirs | Where-Object { $_[1] -and $Desk[$_[1]] -and -not $Desk[$_[0]] }); foreach ($One in $More) { $Desk[$One[0]] = $true } } while ($More)    # and the folders inside it
+    $Desk['DesktopFolder'] = $true
+    @(Get-MsiRows $Path 'SELECT `Shortcut`, `Directory_` FROM `Shortcut`' 2 $Mst | Where-Object { $Desk[$_[1]] } | ForEach-Object { $_[0] })
+}
+
+function Get-MsiUpdate($Props) {    # the auto-update settings it has, and the value that turns each one off
+    $Off   = New-Names
+    $Names = @($Props.Keys) + @("$($Props.SecureCustomProperties)" -split ';' | Where-Object { $_ }) | Select-Object -Unique
+    foreach ($Name in $Names) {
+        $Not = $Name -match $UpdateOff
+        if (-not $Not -and $Name -notmatch $UpdateOn) { continue }
+        $Off[$Name] = switch -regex ("$($Props[$Name])".Trim()) { '^(true|false)$' { ('false', 'true')[[int]$Not] } '^(yes|no)$' { ('no', 'yes')[[int]$Not] } '^(on|off)$' { ('off', 'on')[[int]$Not] } default { ('0', '1')[[int]$Not] } }    # written the way this .msi writes it
+    }
+    $Off
+}
+
+function Get-MsiFolder($Path, $Props, $Mst) {    # the name of the setting for the install folder, if it has one that can be set
+    $Dirs = @(Get-MsiRows $Path 'SELECT `Directory` FROM `Directory`' 1 $Mst | ForEach-Object { $_[0] })
+    @(@($Props.WIXUI_INSTALLDIR, 'INSTALLDIR', 'INSTALLFOLDER', 'APPDIR', 'APPLICATIONFOLDER', 'INSTALLLOCATION', 'INSTALL_ROOT', 'INSTALLROOT') | Where-Object { $_ -and $_ -cmatch '^[A-Z_][A-Z0-9_.]*$' -and $_ -cin $Dirs })[0]
+}
+
+function Get-MstNote($Path, $Mst) {    # what a transform changes in the Property table and on the desktop, in words. Names only, because a value can be a key
+    $Was  = Get-MsiProperty $Path
+    $Now  = Get-MsiProperty $Path $Mst
+    $Sets = @($Now.Keys | Where-Object { $Now[$_] -cne $Was[$_] } | Sort-Object)
+    $Gone = @($Was.Keys | Where-Object { -not $Now.ContainsKey($_) } | Sort-Object)
+    $Desk = @(Get-MsiDesktop $Path).Count - @(Get-MsiDesktop $Path $Mst).Count
+    $(if ($Sets) { "It sets $($Sets -join ', ')" }), $(if ($Gone) { "It takes out $($Gone -join ', ')" }), $(if ($Desk -gt 0) { 'It leaves out the desktop shortcut' }) | Where-Object { $_ }
 }
 
 function Get-MsiFacts($Path, $InstallArgs, $Mst) {    # what a silent install of this .msi would do, and what it needs beside it
@@ -380,6 +442,7 @@ function Test-Script($File) {
             elseif ($Mst -and (Test-MsiTransform $I.FullName $Mst)) { Add PASS "Applies the transform $($S.Transform)" }
             elseif ($Mst) { Add WARN "The transform $($S.Transform) does not go onto this .msi cleanly" 'It may have been made for another version of the app. Make it again for this .msi, or test the install carefully.' }
             if ($Mst) { Add WARN "The transform $($S.Transform) can change what the .msi does, and the .msi's signature does not cover it. SHA-256 $((Get-FileHash -LiteralPath $Mst).Hash)" 'Make sure you know who made it.' }
+            if ($Mst) { $Does = @(Get-MstNote $I.FullName $Mst) -join '. '; if ($Does) { Add INFO "The transform: $($Does.Substring(0, 1).ToLower() + $Does.Substring(1))" } }
             $Facts = Get-MsiFacts $I.FullName $S.InstallArgs $Mst
             if ($MsiTrouble.Count -and $Name) { Add WARN "Part of this .msi could not be read, so it has not all been checked: $(($MsiTrouble | Select-Object -Unique) -join ', ')" 'Press Check package again. If it stays, check the download is complete, and that nothing else has it open.' }
             $Off   = $Facts.Features - $Facts.On
@@ -1454,6 +1517,28 @@ $Jobs = @(
     @{ Name = 'Delete a leftover folder';               Slot = 'AfterUninstall'; Ask = @(, @('Text', 'Full path of the folder, such as C:\ProgramData\App')) }
 )
 
+function Save-MsiChange($Change, $Drop) {    # puts changed properties in an .mst in Files, and points the script at it. Returns its name
+    foreach ($Name in $Change.Keys) {
+        if ($Name -in $MsiLocked) { throw "$Name says which app this is. Changing it would break detection, updates or the uninstall." }
+        if ($Name -cnotmatch '^[A-Za-z_][A-Za-z0-9_.]{0,71}$') { throw "'$Name' is not a name an .msi can hold. Use letters, numbers, _ and dots, starting with a letter." }
+        if ("$($Change[$Name])" -match '[\x00-\x08\x0B\x0C\x0E-\x1F]') { throw "The value of $Name has a hidden character in it. Type it again by hand." }
+    }
+    if (-not $Change.Count -and -not @($Drop | Where-Object { $_ }).Count) { throw 'Nothing has been changed yet.' }
+    $File = Join-Path $Folder $Pack.Script
+    $Set  = Read-Script $File
+    if (-not $Set.ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Use Update to a new version, and pick the same .msi to move it to the latest script.' }
+    $Dir  = $Pack.Installer.DirectoryName
+    $Base = if ($Set.Transform) { Join-Path $Dir $Set.Transform }
+    if ($Base -and -not (Test-Path -LiteralPath $Base)) { throw "The transform $($Set.Transform) is not in the Files folder. Put it back, or clear the Transform box first." }
+    $Name = "$($Pack.App -replace '\W').mst"
+    $To   = Join-Path $Dir $Name
+    New-MsiTransform $Pack.Installer.FullName '' $To $Base $Change $Drop
+    $Left = ([regex]::Replace("$($Set.InstallArgs)", $MsiPair, { param($One) if ($One.Groups[1].Value -cin $Change.Keys) { '' } else { $One.Value } }) -replace '\s+', ' ').Trim()    # the install box wins over a transform, so a setting must not be in both
+    Write-Script $File @{ Transform = Quote $Name; InstallArgs = Quote $Left }
+    if (Test-Standard) { Save-Hash (Split-Path $Folder) (Get-Hash $To) }    # so Check package can tell if it is changed later
+    $Name
+}
+
 function Get-ProfilePath($Text) {    # tidies a path inside a user profile
     $Path = "$Text".Trim().Replace('/', '\').Trim('\') -replace '^(%APPDATA%|\$env:APPDATA)', 'AppData\Roaming' -replace '^(%LOCALAPPDATA%|\$env:LOCALAPPDATA)', 'AppData\Local' -replace '^(%USERPROFILE%|\$env:USERPROFILE)\\?' -replace '^[A-Za-z]:\\Users\\[^\\]+\\?'
     if (-not $Path -or $Path -match '[:*?"<>|%$]|(^|\\)\.\.?(\\|$)|^\\|[. ](\\|$)|~\d') { throw 'Give the folder as it is inside the profile, such as AppData\Roaming\App.' }
@@ -1782,9 +1867,9 @@ try {    # a .cmd cannot have its own icon, so swap it for a shortcut with the l
 # ---- Colours: the same names in light and dark, so one layout serves both ----
 $Looks = @{
     light = @{ BG = '#FAFAF8'; CARD = '#FFFFFF'; LINE = '#E4E2DC'; BAR = '#C8CED8'; TEXT = '#0B0F17'; MUTE = '#5B6270'; SOFT = '#F1F0EC'; CHIP = '#FAFAF8'; HEAD = '#0B0F17'; RAIL = '#3A4452'; ON = '#0B0F17'; TAB = '#FAFAF8'
-               OKB = '#DDF2E7'; OKT = '#0F7A4B'; WB = '#FFF0C7'; WT = '#8A5700'; FB = '#FDE3E0'; FT = '#B3261E'; IB = '#F1F0EC'; IT = '#5B6270' }
+               OKB = '#DDF2E7'; OKT = '#0F7A4B'; WB = '#FFF0C7'; WT = '#8A5700'; FB = '#FDE3E0'; FT = '#B3261E'; IB = '#F1F0EC'; IT = '#5B6270'; HOT = '#FF5A1F' }
     dark  = @{ BG = '#121821'; CARD = '#1A212C'; LINE = '#2A3242'; BAR = '#3A4452'; TEXT = '#F3F4F6'; MUTE = '#8B94A3'; SOFT = '#232B38'; CHIP = '#121821'; HEAD = '#0B0F17'; RAIL = '#3A4452'; ON = '#0B0F17'; TAB = '#2F3A4B'
-               OKB = '#0F3A29'; OKT = '#5ED39B'; WB = '#43330A'; WT = '#FFC83D'; FB = '#4A1C18'; FT = '#FF8A80'; IB = '#2A3242'; IT = '#8B94A3' }
+               OKB = '#0F3A29'; OKT = '#5ED39B'; WB = '#43330A'; WT = '#FFC83D'; FB = '#4A1C18'; FT = '#FF8A80'; IB = '#2A3242'; IT = '#8B94A3'; HOT = '#FF5A1F' }
 }
 
 function Get-Look {    # what was picked last time, or else what Windows is set to
@@ -1989,6 +2074,38 @@ $AskXaml = @'
   <TextBlock x:Name="Tip" Text="Best logo: a wide PNG, about 800 x 160, that looks good on white. Any size works, and big ones are shrunk to fit." FontSize="12" Foreground="{DynamicResource MUTE}" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
  </StackPanel></Border>
  <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="Fields" Margin="22,18,22,6"/></ScrollViewer>
+</DockPanel></Window>
+'@
+
+$MsiXaml = @'
+<Window %HEAD% Title="MSI properties" Width="1120" Height="720" MinWidth="900" MinHeight="520" ShowInTaskbar="False" WindowStartupLocation="CenterOwner">
+<Window.Resources>%RES%</Window.Resources>
+<DockPanel>
+ <Border DockPanel.Dock="Bottom" Background="{DynamicResource CARD}" BorderBrush="{DynamicResource LINE}" BorderThickness="0,1,0,0" Padding="26,14,26,14"><DockPanel>
+  <Button x:Name="Ok" DockPanel.Dock="Right" Style="{StaticResource Main}" MinWidth="130" Content="Save as MST"/>
+  <TextBlock x:Name="Total" Foreground="{DynamicResource MUTE}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/></DockPanel></Border>
+ <StackPanel DockPanel.Dock="Top" Margin="26,20,26,16">
+  <TextBlock x:Name="Head" FontSize="21" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+  <TextBlock x:Name="Note" Foreground="{DynamicResource MUTE}" TextWrapping="Wrap" Margin="0,3,0,0"/></StackPanel>
+ <Grid Margin="26,0,18,14"><Grid.ColumnDefinitions><ColumnDefinition Width="290"/><ColumnDefinition/></Grid.ColumnDefinitions>
+  <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False" VerticalAlignment="Top" Margin="0,0,22,0"><Border Background="{DynamicResource CARD}" BorderBrush="{DynamicResource LINE}" BorderThickness="1" CornerRadius="8" Padding="18,14,16,16"><StackPanel>
+   <TextBlock Text="Common jobs" FontWeight="SemiBold" FontSize="14.5" Margin="0,0,0,12"/>
+   <CheckBox x:Name="Desk"/><TextBlock x:Name="DeskNote" Foreground="{DynamicResource MUTE}" FontSize="12" TextWrapping="Wrap" Margin="27,3,0,14"/>
+   <CheckBox x:Name="Auto"/><TextBlock x:Name="AutoNote" Foreground="{DynamicResource MUTE}" FontSize="12" TextWrapping="Wrap" Margin="27,3,0,14"/>
+   <CheckBox x:Name="Dir"/><TextBox x:Name="DirText" Margin="27,7,0,0" IsEnabled="False"/><TextBlock x:Name="DirNote" Foreground="{DynamicResource MUTE}" FontSize="12" TextWrapping="Wrap" Margin="27,5,0,0"/>
+  </StackPanel></Border></ScrollViewer>
+  <DockPanel Grid.Column="1">
+   <DockPanel DockPanel.Dock="Top" Margin="0,0,8,10">
+    <CheckBox x:Name="All" DockPanel.Dock="Right" Content="Show every property" VerticalAlignment="Center" Margin="16,0,0,0"/>
+    <TextBlock Text="Find" VerticalAlignment="Center" Margin="0,0,10,0"/><TextBox x:Name="Find"/></DockPanel>
+   <Grid DockPanel.Dock="Top" Margin="0,2,18,6"><Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition/><ColumnDefinition Width="170"/></Grid.ColumnDefinitions>
+    <TextBlock Text="Property" Foreground="{DynamicResource MUTE}" FontSize="12"/><TextBlock Grid.Column="1" Text="Value (blank takes it out)" Foreground="{DynamicResource MUTE}" FontSize="12"/><TextBlock Grid.Column="2" Text="In the vendor's .msi" Foreground="{DynamicResource MUTE}" FontSize="12" Margin="14,0,0,0"/></Grid>
+   <Grid DockPanel.Dock="Bottom" Margin="0,10,8,0"><Grid.ColumnDefinitions><ColumnDefinition Width="198"/><ColumnDefinition Width="12"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+    <TextBlock Text="New property" Foreground="{DynamicResource MUTE}" FontSize="12" Margin="0,0,0,4"/><TextBlock Grid.Column="2" Text="Its value" Foreground="{DynamicResource MUTE}" FontSize="12"/>
+    <TextBox x:Name="NewName" Grid.Row="1"/><TextBox x:Name="NewValue" Grid.Row="1" Grid.Column="2"/><Button x:Name="Add" Grid.Row="1" Grid.Column="3" Style="{StaticResource Line}" Content="Add" Margin="12,0,0,0" MinHeight="32"/></Grid>
+   <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="List" Margin="0,0,8,0"/></ScrollViewer>
+  </DockPanel>
+ </Grid>
 </DockPanel></Window>
 '@
 
@@ -2419,6 +2536,150 @@ function Close-Editor {    # before anything that would lose what was typed. Fal
     $true
 }
 
+# ---- The Property table of an .msi, like Orca's, saved in an .mst ----
+function Show-MsiEditor {
+    $Msi  = $Pack.Installer.FullName
+    $Set  = Read-Script (Join-Path $Folder $Pack.Script)    # as saved right now
+    if (-not $Set.ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Use Update to a new version, and pick the same .msi to move it to the latest script.' }
+    $Mst  = if ($Set.Transform) { Join-Path $Pack.Installer.DirectoryName $Set.Transform }
+    if ($Mst -and -not (Test-Path -LiteralPath $Mst)) { throw "The transform $($Set.Transform) is not in the Files folder. Put it back, or clear the Transform box first." }
+    $MsiTrouble.Clear()
+    $Was  = Get-MsiProperty $Msi                                      # the vendor's own
+    $Now  = if ($Mst) { Get-MsiProperty $Msi $Mst } else { $Was }     # with the transform it uses now
+    if (-not $Now.Count) { throw "The properties of $($Pack.Installer.Name) could not be read. Check the file is complete, and that nothing else has it open." }
+    $Desk = @(Get-MsiDesktop $Msi $Mst)
+    $Off  = Get-MsiUpdate $Now
+    $DirName = Get-MsiFolder $Msi $Now $Mst
+    if ($MsiTrouble.Count) { throw "Part of this .msi could not be read: $(($MsiTrouble | Select-Object -Unique) -join ', '). Press Check package and try again." }
+
+    $D    = New-Window $MsiXaml
+    $Line = New-Names    # one for each property: its box, what it was, and the parts that show a change
+    $D.Window.Height = [Math]::Min(720, [Windows.SystemParameters]::WorkArea.Height - 20)
+    $D.Window.Width  = [Math]::Min(1120, [Windows.SystemParameters]::WorkArea.Width - 20)
+    $D.Head.Text = "Properties of $($Pack.Installer.Name)"
+    $D.Note.Text = "Like the Property table in Orca. $(if ($Mst) { "Shown with $($Set.Transform) on it. " })Changes are saved in an .mst, so the vendor's .msi is never touched."
+
+    $Show = {    # which rows to show, and how many have changed
+        $Word = $D.Find.Text.Trim()
+        $Num  = 0
+        foreach ($Name in $Line.Keys) {
+            $One  = $Line[$Name]
+            $Text = $One.Box.Text
+            $New  = $Text -cne $One.Start
+            $Not  = $Text -cne $One.Vendor    # not what the vendor ships
+            if ($New) { $Num++ }
+            $One.Box.SetResourceReference([Windows.Controls.Control]::BorderBrushProperty, $(if ($Not) { 'HOT' } else { 'BAR' }))
+            $One.Old.Text = if (-not $Not) { '' } elseif (-not $One.In) { 'Not in it' } else { $One.Vendor }
+            $One.Undo.Visibility = if ($Not -and -not $One.Lock) { 'Visible' } else { 'Hidden' }
+            $Hit = if ($Word) { $Name -like "*$([Management.Automation.WildcardPattern]::Escape($Word))*" -or $Text -like "*$([Management.Automation.WildcardPattern]::Escape($Word))*" } else { $D.All.IsChecked -or $Not -or $New -or $Name -cmatch '^[A-Z][A-Z0-9_.]*$' }
+            $One.Row.Visibility = if ($Hit) { 'Visible' } else { 'Collapsed' }
+        }
+        if ($Desk.Count -and $D.Desk.IsEnabled -and $D.Desk.IsChecked) { $Num++ }
+        $D.Total.Text    = if ($Num) { Get-Many $Num 'change to save' 'changes to save' } else { 'Nothing changed yet' }
+        $D.Ok.IsEnabled = [bool]$Num
+    }
+
+    $Put = {    # adds one row
+        param($Name, $Start, $Vendor, $In)
+        $Lock = $Name -in $MsiLocked
+        $Row  = New-Object Windows.Controls.Grid
+        $Row.Margin = '0,0,0,6'
+        foreach ($Wide in 210, 0, 170) { $Col = New-Object Windows.Controls.ColumnDefinition; if ($Wide) { $Col.Width = New-Object Windows.GridLength $Wide }; [void]$Row.ColumnDefinitions.Add($Col) }
+        $Label = New-Text $Name 13 $(if ($Lock) { 'MUTE' } else { 'TEXT' }) '0,0,10,0'
+        $Label.TextWrapping = 'NoWrap'; $Label.TextTrimming = 'CharacterEllipsis'; $Label.VerticalAlignment = 'Center'; $Label.ToolTip = $Name
+        $Box = New-Object Windows.Controls.TextBox
+        $Box.Text = "$Start"
+        [Windows.Controls.Grid]::SetColumn($Box, 1)
+        [Windows.Automation.AutomationProperties]::SetName($Box, "Value of $Name")
+        if ($Lock) { $Box.IsReadOnly = $true; $Box.Opacity = 0.55; $Box.ToolTip = 'Locked, because it says which app this is. Changing it would break detection, updates or the uninstall.' }
+        $Side = New-Object Windows.Controls.DockPanel
+        $Side.Margin = '14,0,0,0'
+        [Windows.Controls.Grid]::SetColumn($Side, 2)
+        $Undo = New-Object Windows.Controls.Button
+        $Undo.Style   = $D.Window.FindResource('Icon')
+        $Undo.Content = [string][char]0xE7A7
+        $Undo.ToolTip = 'Put back what the vendor has'
+        $Undo.Tag     = $Name
+        $Undo.VerticalAlignment = 'Center'
+        [Windows.Automation.AutomationProperties]::SetName($Undo, "Put $Name back")
+        [Windows.Controls.DockPanel]::SetDock($Undo, 'Right')
+        $Undo.Add_Click({ $One = $Line[$this.Tag]; $One.Box.Text = $One.Vendor; [void]$One.Box.Focus() })
+        $Old = New-Text '' 12 'MUTE' '0'
+        $Old.TextWrapping = 'NoWrap'; $Old.TextTrimming = 'CharacterEllipsis'; $Old.VerticalAlignment = 'Center'
+        [void]$Side.Children.Add($Undo); [void]$Side.Children.Add($Old)
+        [void]$Row.Children.Add($Label); [void]$Row.Children.Add($Box); [void]$Row.Children.Add($Side)
+        $Line[$Name] = @{ Row = $Row; Box = $Box; Old = $Old; Undo = $Undo; Lock = $Lock; In = $In; Start = $Box.Text; Vendor = "$Vendor" }
+        $Box.Add_TextChanged({ & $Show })
+        $Row
+    }
+    foreach ($Name in @($Now.Keys) + @($Was.Keys | Where-Object { -not $Now.ContainsKey($_) }) | Sort-Object) { [void]$D.List.Children.Add((& $Put $Name $Now[$Name] $Was[$Name] $Was.ContainsKey($Name))) }
+    $AddRow = { param($Name) $New = & $Put $Name '' "$($Was[$Name])" $Was.ContainsKey($Name); $D.List.Children.Insert(0, $New) }    # a new one goes at the top, where it can be seen
+
+    # The tick boxes
+    $D.Desk.Content = 'Leave out the desktop shortcut'
+    $Gone = -not $Desk.Count -and $Mst -and @(Get-MsiDesktop $Msi).Count
+    $D.Desk.IsEnabled = [bool]$Desk.Count
+    $D.Desk.IsChecked = [bool]$Gone
+    $D.DeskNote.Text  = if ($Gone) { "$($Set.Transform) already leaves it out" } elseif ($Desk.Count) { "$(Get-Many $Desk.Count 'shortcut' 'shortcuts') on the desktop. The Start menu is not changed" } else { 'This .msi puts none on the desktop. If the app makes one itself, use Edit script > Add a common step' }
+    $D.Auto.Content = 'Turn off auto-update'
+    $D.Auto.IsEnabled = [bool]$Off.Count
+    $D.Auto.IsChecked = [bool]$Off.Count -and -not @($Off.Keys | Where-Object { "$($Now[$_])" -ne $Off[$_] }).Count
+    $D.AutoNote.Text  = if ($Off.Count) { "Sets $((@($Off.Keys | Sort-Object) | ForEach-Object { "$_ to $($Off[$_])" }) -join ', '). Check with the vendor that this is the right value" } else { 'No auto-update setting was found in this .msi. If it uses a scheduled task, use Edit script > Add a common step' }
+    $D.Auto.Add_Click({
+        foreach ($Name in $Off.Keys) {
+            if (-not $Line[$Name]) { & $AddRow $Name }
+            $Line[$Name].Box.Text = if ($D.Auto.IsChecked) { $Off[$Name] } else { $Line[$Name].Vendor }
+        }
+        & $Show
+    })
+    $D.Dir.Content = 'Install to this folder'
+    $D.Dir.IsEnabled = [bool]$DirName
+    $D.DirNote.Text  = if ($DirName) { "Sets $DirName. Some installers ignore it, so test it in Sandbox" } else { 'No setting for the install folder was found in this .msi' }
+    if ($DirName) {
+        $D.DirText.Text = "$($Now[$DirName])"
+        $D.Dir.IsChecked = $D.DirText.IsEnabled = [bool]"$($Now[$DirName])"
+    }
+    [Windows.Automation.AutomationProperties]::SetName($D.DirText, 'Install folder')
+    $SetDir = { if (-not $Line[$DirName]) { & $AddRow $DirName }; $Line[$DirName].Box.Text = if ($D.Dir.IsChecked) { $D.DirText.Text.Trim() } else { $Line[$DirName].Vendor } }
+    $D.Dir.Add_Click({ $D.DirText.IsEnabled = [bool]$D.Dir.IsChecked; & $SetDir; & $Show; if ($D.Dir.IsChecked) { [void]$D.DirText.Focus() } })
+    $D.DirText.Add_TextChanged({ & $SetDir; & $Show })
+
+    [Windows.Automation.AutomationProperties]::SetName($D.Find, 'Find a property')
+    [Windows.Automation.AutomationProperties]::SetName($D.NewName, 'Name of a new property')
+    [Windows.Automation.AutomationProperties]::SetName($D.NewValue, 'Value of a new property')
+    $D.Desk.Add_Click({ & $Show })
+    $D.All.Add_Click({ & $Show })
+    $D.Find.Add_TextChanged({ & $Show })
+    $D.Add.Add_Click({
+        $Name = $D.NewName.Text.Trim()
+        if ($Name -cnotmatch '^[A-Za-z_][A-Za-z0-9_.]{0,71}$') { [void](Say 'Give the property a name with letters, numbers, _ and dots, starting with a letter. Such as ALLUSERS.' 'Warning'); return }
+        if ($Name -in $MsiLocked) { [void](Say "$Name is locked, because it says which app this is." 'Warning'); return }
+        if (-not $D.NewValue.Text) { [void](Say "Give $Name a value." 'Warning'); return }
+        if (-not $Line[$Name]) { & $AddRow $Name }
+        $Line[$Name].Box.Text = $D.NewValue.Text
+        $D.NewName.Text = $D.NewValue.Text = ''
+        & $Show
+        $Line[$Name].Row.BringIntoView()
+    })
+    $D.Ok.Add_Click({
+        if ($DirName -and $D.Dir.IsChecked -and $D.DirText.Text.Trim() -notmatch '^[A-Za-z]:\\[^*?"<>|/:\[\]%]+$') { [void](Say 'Give the full path of the install folder, such as C:\Program Files\App, or untick it.' 'Warning'); return }
+        $D.Window.DialogResult = $true
+    })
+    & $Show
+    $D.Window.Add_Loaded({ [void]$D.Find.Focus() })
+    $D.Window.Add_Closing({ if (-not $D.Window.DialogResult -and $D.Ok.IsEnabled -and (Say 'Close without saving your changes?' 'Question' 'YesNo' 'No') -ne 'Yes') { $_.Cancel = $true } })
+    if (-not (Show-Dialog $D.Window)) { return }
+
+    $Change = New-Names
+    foreach ($Name in $Line.Keys) { if ($Line[$Name].Box.Text -cne $Line[$Name].Start) { $Change[$Name] = $Line[$Name].Box.Text } }
+    $Drop = if ($D.Desk.IsEnabled -and $D.Desk.IsChecked) { $Desk }
+    $Made = Save-MsiChange $Change $Drop
+    Update-Window
+    $Sets = @($Change.Keys | Where-Object { $Change[$_] } | Sort-Object)
+    $Outs = @($Change.Keys | Where-Object { -not $Change[$_] } | Sort-Object)
+    [void](Say "Made $Made in the Files folder and set the script to apply it.`n$(if ($Sets) { "`nSet: $($Sets -join ', ')" })$(if ($Outs) { "`nTaken out: $($Outs -join ', ')" })$(if ($Drop) { "`nLeft out: the desktop shortcut" })$(if ($Mst) { "`nKept: everything else in $($Set.Transform)" })`n`nTest it in Sandbox before you deploy.")
+}
+
 # ---- More: words, what it needs (Pack, Installer or nothing), what it does, and its group in the menu ----
 $MoreItems = @(
     @('Update to a new version...', 'Installer', { $Path = Select-Installer "Pick the new installer for $($Pack.App)"; if ($Path) { Open-Made (Show-NewPackage $Path $true) } }, ''),
@@ -2434,6 +2695,7 @@ $MoreItems = @(
             Open-Made $New
         }
     }, ''),
+    @('Edit MSI properties...', 'Msi', { Show-MsiEditor }, 'Transforms'),
     @('Add a transform (.mst)...', 'Msi', {
         $File = Join-Path $Folder $Pack.Script
         if (-not (Read-Script $File).ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Use Update to a new version, and pick the same .msi to move it to the latest script.' }
@@ -2445,18 +2707,13 @@ $MoreItems = @(
         Update-Window
     }, 'Transforms'),
     @('Make a transform from the settings', 'Settings', {
-        $File = Join-Path $Folder $Pack.Script
-        if (-not (Read-Script $File).ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Use Update to a new version, and pick the same .msi to move it to the latest script.' }
-        $Was  = "$((Read-Script $File).InstallArgs)"
-        $Dir  = $Pack.Installer.DirectoryName
-        $Base = if ($Pack.Set.Transform) { Join-Path $Dir $Pack.Set.Transform }
-        if ($Base -and -not (Test-Path -LiteralPath $Base)) { throw "The transform $($Pack.Set.Transform) is not in the Files folder. Put it back, or clear the Transform box first." }
-        $Name = "$($Pack.App -replace '\W').mst"
-        New-MsiTransform $Pack.Installer.FullName $Was (Join-Path $Dir $Name) $Base    # Busy shows what went wrong, if anything
-        $Left = ([regex]::Replace($Was, '(?<!\w)[A-Z][A-Z0-9_]*=("[^"]*"|\S+)', '') -replace '\s+', ' ').Trim()
-        Write-Script $File @{ Transform = Quote $Name; InstallArgs = Quote $Left }
+        $Was    = "$((Read-Script (Join-Path $Folder $Pack.Script)).InstallArgs)"
+        $Old    = $Pack.Set.Transform
+        $Change = @{}
+        foreach ($Pair in [regex]::Matches($Was, $MsiPair)) { $Change[$Pair.Groups[1].Value] = $Pair.Groups[2].Value.Trim('"') }
+        $Name   = Save-MsiChange $Change    # Busy shows what went wrong, if anything
         Update-Window
-        [void](Say "Made $Name in the Files folder and set the script to apply it.`n`nIt holds: $Was$(if ($Base) { "`nand everything that was in $($Pack.Set.Transform)" })`n`nThose settings were taken out of the install box, because the transform now carries them.")
+        [void](Say "Made $Name in the Files folder and set the script to apply it.`n`nIt holds: $Was$(if ($Old) { "`nand everything that was in $Old" })`n`nThose settings were taken out of the install box, because the transform now carries them.")
     }, 'Transforms'),
     @('Make old version remediation...', '', {
         $Set = @{ AppName = "$($Pack.App)"; Version = "$($Pack.Version)"; Branch = "$($Pack.Set.Branch)"; UninstallArgs = "$($Pack.Set.UninstallArgs)"; CloseApps = ($Pack.Set.CloseApps -join ', '); NeedNew = 'Yes'; ReportOnly = 'Yes'; Developer = Get-Developer }
@@ -2712,7 +2969,7 @@ function Show-View {    # draws what Studio knows now. It checks nothing
     else {
         switch ($Stop) {
             'Edit'   { $script:Hint = 'Nothing changes until you save'
-                       Set-Foot @(@('step', 'Add a common step', 0xE710), @('seek', 'Look up switch', 0xE721), @('raw', 'Open raw .ps1', 0xE943), @('save', 'Save and check')) }
+                       Set-Foot @(@('step', 'Add a common step', 0xE710), $(if (Test-Need 'Msi') { , @('props', 'MSI properties', 0xE90F) } else { , @('seek', 'Look up switch', 0xE721) }), @('raw', 'Open raw .ps1', 0xE943), @('save', 'Save and check')) }
             'Check'  { $script:Hint = $Line
                        if ($Ready) { Set-Foot @(@('check', 'Check again', 0xE72C), @('go:Test', 'Next: test in Sandbox', 0xE72A)) } elseif (-not $Pack -and (Get-RawScript)) { Set-Foot @(@('raw', 'Open raw .ps1', 0xE943), @('check', 'Check again', 0xE72C)) } else { Set-Foot @(, @('check', 'Check again', 0xE72C)) } }
             'Test'   { $script:Hint = if ($Fails) { Get-StopText } else { 'Needs Windows Pro or Enterprise' }
@@ -2871,6 +3128,7 @@ function Invoke-Press($Do, $Button) {    # every button in the page and along th
             break
         }
         '^step$'        { Show-Menu $StepMenu $Button 'Top'; break }
+        '^props$'       { Start-More @($MoreItems | Where-Object { $_[0] -eq 'Edit MSI properties...' })[0]; break }
         '^seek$'        { Busy 'Looking it up...' { Find-EditSwitch }; break }
         '^raw$'         { if (Close-Editor) { Open-RawScript (Get-RawScript); $script:Stop = 'Check'; Show-View; $script:Hint = $UI.Status.Text = 'When you have saved the raw script, press Check again' }; break }
         '^save$'        { if (Save-Editor) { $script:Previous = @(Get-Problem); $script:Stop = 'Check'; Busy 'Checking...' { Update-Window } }; break }
