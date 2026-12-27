@@ -66,6 +66,8 @@ Copy the script and change the Settings block at the top. Nothing below it needs
 | `$WaitMinutes` | The longest to wait for everything it runs |
 | `$MaxDefers` | How many times a user can defer. 0 for no Defer button |
 | `$MaxMissed` | Close the app anyway after this many warnings nobody answered. 0 for never |
+| `$TrustOpenFolder` | Leave this off. Turned on, it runs an uninstaller that ordinary users can change |
+| `$FullMsiLog` | Turn on while testing to always get the full MSI log. It can hold keys |
 | `$Logo`, `$WindowTitle` | The logo file and the title of the warning window |
 
 ## Add your own steps
