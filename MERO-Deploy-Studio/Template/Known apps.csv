@@ -11,3 +11,4 @@ node,Node.js,Node.js,node,,,OpenJS.NodeJS,
 anydesk,AnyDesk,AnyDesk Software,AnyDesk,,,AnyDesk.AnyDesk,
 vscode,Microsoft Visual Studio Code,Microsoft,Code,,,Microsoft.VisualStudioCode,
 fme,FME Form,Safe Software,,,"-d""C:\Windows\Temp\FME-installer"" -s -sp""/qn /norestart INSTALLLEVEL=3 ENABLE_POST_INSTALL_TASKS=no""",,INSTALLLEVEL=3 ENABLE_POST_INSTALL_TASKS=no
+anaconda,Anaconda3,Anaconda,,/S,/InstallationType=AllUsers /RegisterPython=0 /AddToPath=0 /S /D=C:\ProgramData\Anaconda3,Anaconda.Anaconda3,

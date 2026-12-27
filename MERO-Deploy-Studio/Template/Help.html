@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MERO Deploy Studio Help</title>
+<style>
+:root { --bg:#FAFAF8; --card:#FFFFFF; --line:#E4E2DC; --text:#0B0F17; --mute:#5B6270; --soft:#F1F0EC; --hot:#FF5A1F; --link:#B23A0A; color-scheme:light dark }
+@media (prefers-color-scheme:dark) { :root { --bg:#121821; --card:#1A212C; --line:#2A3242; --text:#F3F4F6; --mute:#A3ABB8; --soft:#232B38; --link:#FF9A73 } }
+* { box-sizing:border-box }
+html { scroll-behavior:smooth; scroll-padding-top:20px }
+body { margin:0; background:var(--bg); color:var(--text); font:16px/1.6 "Segoe UI",system-ui,sans-serif }
+header { background:#0B0F17; color:#F3F4F6; border-bottom:3px solid var(--hot); padding:22px 28px }
+header b { font-size:22px } header span { color:#A3ABB8; display:block }
+.page { display:grid; grid-template-columns:230px minmax(0,740px); gap:44px; max-width:1080px; margin:0 auto; padding:32px 28px 80px }
+nav { position:sticky; top:24px; align-self:start }
+nav a { display:block; padding:7px 0; color:var(--text); text-decoration:none } nav a:hover { color:var(--link); text-decoration:underline }
+h2 { font-size:25px; line-height:1.3; margin:0 0 10px } section { margin-bottom:52px }
+h3 { font-size:17px; margin:26px 0 4px } p { margin:0 0 12px } li { margin-bottom:7px }
+a { color:var(--link) } a:focus-visible { outline:2px solid var(--hot); outline-offset:3px }
+code { font:14px Consolas,monospace; background:var(--soft); padding:2px 6px; border-radius:4px; overflow-wrap:anywhere }
+.wide { overflow-x:auto } table { border-collapse:collapse; width:100%; background:var(--card); border:1px solid var(--line) }
+th,td { text-align:left; vertical-align:top; padding:9px 13px; border-bottom:1px solid var(--line) } th { background:var(--soft); font-weight:600 }
+footer { color:var(--mute); border-top:1px solid var(--line); padding-top:16px }
+@media (max-width:760px) { .page { grid-template-columns:minmax(0,1fr); gap:24px; padding:24px 18px 60px } nav { position:static; columns:2 } }
+@media (prefers-reduced-motion:reduce) { html { scroll-behavior:auto } }
+@media print { nav { display:none } .page { display:block } }
+</style>
+</head>
+<body>
+<header><b>MERO Deploy Studio</b><span>Help. This page is on your PC and works offline.</span></header>
+<div class="page">
+<nav aria-label="Help sections">
+<a href="#start">Getting started</a><a href="#edit">Edit script</a><a href="#switches">Silent switches</a><a href="#remove">Removing and updating</a><a href="#logs">Logs and exit codes</a><a href="#trouble">If something goes wrong</a>
+</nav>
+<main>
+<section id="start"><h2>Getting started</h2>
+<ol>
+<li><b>New package.</b> Pick an .exe or .msi. Studio reads it and suggests the settings.</li>
+<li><b>Edit script.</b> Look over the settings and save.</li>
+<li><b>Check package.</b> Fix anything marked as a fail. Read the warnings.</li>
+<li><b>Test in Sandbox.</b> Installs and uninstalls it in a throwaway copy of Windows. Or double-click <code>Install.cmd</code> in the package on a test PC, which really installs it.</li>
+<li><b>Wrap for Intune.</b> Makes the .intunewin file.</li>
+<li><b>Add to Intune.</b> Shows each setting to copy into Intune, and makes the Recipe to hand over.</li>
+</ol>
+<p>Try every package on a small pilot group before everyone gets it.</p></section>
+
+<section id="edit"><h2>Edit script</h2>
+<div class="wide"><table><tr><th>Setting</th><th>What to put</th></tr>
+<tr><td>App name</td><td>The name in Add or Remove Programs, without the version. This is how the app is found and removed, so it matters most.</td></tr>
+<tr><td>Version you are deploying</td><td>The version Windows shows once it is installed.</td></tr>
+<tr><td>One release line only</td><td>For apps that sit side by side, such as .NET, Python and Java. <code>8.0 x64</code> leaves 9.0 alone. Leave it blank for most apps.</td></tr>
+<tr><td>Silent switch for an .exe</td><td>Makes it install with no windows. For an .msi, leave it blank unless you need a property.</td></tr>
+<tr><td>Silent switch to uninstall</td><td>Used when an .exe version is removed.</td></tr>
+<tr><td>Apps to close</td><td>Process names without .exe, with commas between them. People are warned before these are closed.</td></tr>
+<tr><td>Minutes to warn, Times they can defer</td><td>How long the warning shows, and how often people can put it off.</td></tr>
+</table></div>
+<p style="margin-top:14px">The tabs beside Settings are for your own steps before and after the install or uninstall, such as copying a file.</p></section>
+
+<section id="switches"><h2>Silent switches</h2>
+<p>Studio looks in the apps you told it to remember, then in its own lists, then at how the installer was made. <b>Look up switch</b> in Edit script tells you what it found and opens a page to check it.</p>
+<div class="wide"><table><tr><th>Made with</th><th>Usual switch</th></tr>
+<tr><td>Inno Setup</td><td><code>/VERYSILENT /NORESTART</code></td></tr>
+<tr><td>NSIS</td><td><code>/S</code> (capital S)</td></tr>
+<tr><td>WiX</td><td><code>/quiet /norestart</code></td></tr>
+<tr><td>InstallShield</td><td><code>/s /v"/qn"</code></td></tr>
+<tr><td>Advanced Installer</td><td><code>/exenoui /qn</code></td></tr>
+<tr><td>Squirrel</td><td><code>--silent</code></td></tr>
+<tr><td>InstallAware or Wise</td><td><code>/s</code></td></tr>
+<tr><td>.msi</td><td>Nothing. The script adds it.</td></tr></table></div>
+<h3>Your own apps</h3>
+<p>Once a package works, use <b>More &gt; Remember this app</b>. Next time, Studio fills in the switches for you. They are kept in <code>My apps.csv</code> in the Template folder. Copy that file across when you move to a new Studio. Never put passwords or licence keys in it.</p></section>
+
+<section id="remove"><h2>Removing and updating</h2>
+<div class="wide"><table><tr><th>You want to</th><th>Do this</th></tr>
+<tr><td>Take off older versions first</td><td>Tick <b>Remove older versions before installing</b>. It finds both .exe and .msi versions. For .NET, Python and Java, set the release line too.</td></tr>
+<tr><td>Go back to an older version</td><td>Tick <b>Go back to this version if a newer one is installed</b>. Without it, a newer version is left alone. Turn off the app's own updates, or it will update itself and Intune will put the old one back again.</td></tr>
+<tr><td>Package the next version</td><td><b>More &gt; Update to a new version</b>. Your settings and steps are kept.</td></tr>
+<tr><td>Only remove an app</td><td><b>More &gt; Make a removal package</b>. Press <b>Pick an app on this PC</b> to fill in the form.</td></tr>
+</table></div></section>
+
+<section id="logs"><h2>Logs and exit codes</h2>
+<p>Every run writes a log in <code>C:\Windows\Logs\Software</code>, named after the app. Look there first.</p>
+<div class="wide"><table><tr><th>Code</th><th>What it means</th></tr>
+<tr><td>0</td><td>It worked, or there was nothing to do.</td></tr>
+<tr><td>3010</td><td>It worked, and the PC needs a restart to finish.</td></tr>
+<tr><td>1641</td><td>It worked, and the installer has started a restart.</td></tr>
+<tr><td>1602</td><td>The user deferred, or the app could not be closed safely. Intune tries again later.</td></tr>
+<tr><td>Anything else</td><td>It failed. The log says why.</td></tr></table></div></section>
+
+<section id="trouble"><h2>If something goes wrong</h2>
+<h3>It says it worked, but the app is not there</h3>
+<p>The installer may have installed for one user only, or finished without doing anything. Run the installer by hand to see what it says, and look for an all users switch.</p>
+<h3>The older version was not removed</h3>
+<p>Check that the app name matches Add or Remove Programs, and that <b>Remove older versions</b> is ticked. The log says when a name was close but did not match.</p>
+<h3>A window opens and it waits</h3>
+<p>The silent switch is wrong or missing. Press <b>Look up switch</b>.</p>
+<h3>An .msi fails and the log is not enough</h3>
+<p>Tick <b>Always write the full .msi log</b>, test again, then untick it. That log can hold licence keys.</p>
+<h3>Antivirus takes a Studio file away</h3>
+<p>Check that you downloaded Studio from merodeploystudio.com. If you did, restore the file and report it to your antivirus maker as a false alarm. On a work PC, ask your security team first.</p>
+</section>
+<footer>More in the <a href="https://merodeploystudio.com/guide">online guide</a>.</footer>
+</main></div></body></html>

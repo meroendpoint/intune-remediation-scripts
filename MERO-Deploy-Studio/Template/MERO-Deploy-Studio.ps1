@@ -14,6 +14,8 @@
     Wrap for Intune:  makes the .intunewin file with Microsoft's own tool
     Recipe:           a handover document with the MERO logo and yours
     Remediation:      Intune Remediations scripts that clear up old versions
+    Remember app:     keeps the switches of your own apps in My apps.csv for next time
+    Help:             press F1
 
     New packages use one name and one layout:
     Vendor_Product_v1.2.3_x64_r1\
@@ -37,7 +39,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           27/12/2026
-    Version:        7.5
+    Version:        7.7
 #>
 
 param([string]$Folder, [string]$Report)
@@ -280,50 +282,67 @@ function Expand-Installer($Path, $To) {    # unpacks a self-extracting .exe with
     }
 }
 
-function Get-WingetRow($Lines) {    # the Id and Version from each row of 'winget search'
-    $Rows = $false
-    foreach ($Line in $Lines) {
-        if ($Line -match '^-{10,}') { $Rows = $true; continue }
-        if ($Rows -and $Line -match '^.+?\s+(?<Id>[\w+-]+(\.[\w+-]+)+)\s+(?<Ver>\S+)') { [pscustomobject]@{ Id = $Matches.Id; Version = $Matches.Ver } }
-    }
+function Get-ListedApp($FileName) {    # this installer in Winget apps.csv: common apps, with the switches Microsoft's winget catalogue gives. The closest file name wins
+    try { $List = @(Import-Csv (Join-Path $PSScriptRoot 'Winget apps.csv') -ErrorAction Stop) } catch { return }
+    $List | Where-Object { $_.Pattern -and $FileName -like $_.Pattern } | Sort-Object { $_.Pattern.Length } -Descending | Select-Object -First 1
 }
 
-function Read-WingetManifest($Yaml, $Hash) {    # the installer type and silent switch, from the entry for this exact file if it is there
-    $Parts = $Yaml -split '(?m)^Installers:[ \t]*\r?$', 2
-    $Block = ($Parts[1] -split '(?m)^- ') | Where-Object { $_ -match "InstallerSha256:\s*$Hash" } | Select-Object -First 1
-    $Out = @{ Exact = [bool]$Block }
-    foreach ($Key in 'InstallerType', 'Silent') {
-        foreach ($Text in $(if ($Block) { $Block, $Parts[0] } else { $Parts[0], $Parts[1] })) {
-            if ("$Text" -notmatch "(?m)^[ \t]*${Key}:[ \t]*(\S.*?)[ \t]*\r?$") { continue }
-            $Value = $Matches[1]
-            if ($Value -match '^([''"])(.*)\1$') { $Value = $Matches[2].Replace("''", "'") }
-            $Out[$Key] = $Value
-            break
-        }
-    }
-    if (-not $Out.Silent) { $Out.Silent = @{ nullsoft = '/S'; inno = '/VERYSILENT /NORESTART'; burn = '/quiet /norestart' }["$($Out.InstallerType)"] }    # winget's own default for these types
-    $Out
+function Get-ProductName($File) {    # what the installer calls itself, without the version, so the next one is known too
+    $Name = if ($File.Extension -eq '.msi') { Get-MsiValue $File.FullName 'ProductName' } else { $File.VersionInfo.ProductName }
+    ("$Name".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s*\bv?\d+(\.\d+)+.*$').Trim(' -')
 }
 
-function Find-WingetSwitch($Path, $Name, $Version) {    # looks the installer up in Microsoft's winget catalogue. Needs the internet
-    [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
-    $Tries = @()
-    $Known = (Get-InstallerInfo (Get-Item -LiteralPath $Path)).WingetId
-    if ($Known) { $Tries += [pscustomobject]@{ Id = $Known; Version = '' } }
-    if ($Name -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
-        $Tries += Get-WingetRow (& winget.exe search $Name --source winget --accept-source-agreements --disable-interactivity 2>$null) | Select-Object -First 4
+function Get-MyApp($File) {    # this installer in My apps.csv, which holds the ones you told Studio to remember. The newest line wins
+    try { $List = @(Import-Csv (Join-Path $PSScriptRoot 'My apps.csv') -ErrorAction Stop) } catch { return }
+    if (-not $List) { return }
+    $Name    = "$($File.BaseName)$($File.Extension)"
+    $Product = Get-ProductName $File
+    $List | Where-Object { $_.Pattern -and $Name -like $_.Pattern -and (-not $_.Product -or $_.Product -eq $Product) } | Select-Object -Last 1
+}
+
+function New-MyApp($File, $Set, $Vendor) {    # one line for My apps.csv, from a package that works
+    $Name    = [Management.Automation.WildcardPattern]::Escape("$($File.BaseName)")
+    $Pattern = ($Name -replace 'v?\d+([._-]\d+)*', '*' -replace '\*{2,}', '*') + $File.Extension
+    $Product = Get-ProductName $File
+    $Plain   = $File.BaseName -replace '\d+' -replace '(?i)setup|installer|install|update|x64|x86|amd64|win|bit|full|release' -replace '[\W_]+'
+    if (-not $Product -and $Plain.Length -lt 3) { throw "Studio cannot remember $($File.BaseName)$($File.Extension). The name could be any app, and the file does not say what it is. Rename the installer to the name of the app, make the package again, and then remember it." }
+    [pscustomobject]@{ Pattern = $Pattern; Product = $Product; AppName = "$($Set.AppName)"; Vendor = "$Vendor"; CloseApps = (@($Set.CloseApps | Where-Object { $_ }) -join ','); UninstallArgs = "$($Set.UninstallArgs)"; InstallArgs = "$($Set.InstallArgs)" }
+}
+
+function Save-MyApp($Row) {    # adds the line, in place of an earlier one for the same installer
+    $File = Join-Path $PSScriptRoot 'My apps.csv'
+    $Rest = @(if (Test-Path -LiteralPath $File) { Import-Csv -LiteralPath $File | Where-Object { $_.Pattern -ne $Row.Pattern -or "$($_.Product)" -ne $Row.Product } })
+    $Rest + $Row | Select-Object Pattern, Product, AppName, Vendor, CloseApps, UninstallArgs, InstallArgs | Export-Csv -LiteralPath $File -NoTypeInformation -Encoding UTF8
+}
+
+# ---- Apps that are on this PC ----
+function Get-Installed {    # what Add or Remove Programs shows for everyone on this PC, in order of name
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.DisplayName)".Trim() -and $_.SystemComponent -ne 1 -and -not $_.ParentKeyName -and ($_.UninstallString -or $_.WindowsInstaller -eq 1) } |
+        Sort-Object DisplayName, DisplayVersion
+}
+
+function Get-RemovalGuess($One) {    # what a removal package for this app needs, from what Windows holds about it
+    $Full = "$($One.DisplayName)".Trim()
+    $Name = ($Full -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$').Trim(' -')
+    if (-not $Name -or -not (Test-AppName $One $Name)) { $Name = $Full }    # a name with other words in it is used whole
+    $Arch = if ($Full -match 'arm64') { 'arm64' } elseif ($Full -match '64[\s-]?bit|x64') { 'x64' } elseif ($Full -match '32[\s-]?bit|x86') { 'x86' }
+    $Line = "$($One.UninstallString)"
+    $Args1 = ''
+    if ($One.WindowsInstaller -ne 1 -and $Line -notmatch 'msiexec' -and -not $One.QuietUninstallString) {    # an .msi needs no switch, and one with its own silent command is used as it is
+        $Exe = if ($Line -match '^"([^"]+)"' -or $Line -match '^(.+?\.exe)') { $Matches[1] }
+        $Args1 = if     ($Exe -match '\\Package Cache\\')       { '/quiet /norestart' }
+                 elseif ($Exe -match '\\unins\d+\.exe$')         { '/VERYSILENT /NORESTART' }
+                 elseif ($Exe -and (Test-Path -LiteralPath $Exe)) { "$((Get-InstallerKind $Exe).Use)" -replace '/s /v"/qn"', '/s' }
     }
-    $Hash = (Get-FileHash -LiteralPath $Path).Hash
-    foreach ($Try in $Tries) {
-        $Base = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/$($Try.Id.Substring(0, 1).ToLower())/$($Try.Id.Replace('.', '/'))"
-        foreach ($Ver in @($Version, "$Version.0", $Try.Version) | Where-Object { "$_".Trim('.0') } | Select-Object -Unique) {
-            try { $Yaml = (Invoke-WebRequest "$Base/$Ver/$($Try.Id).installer.yaml" -UseBasicParsing -TimeoutSec 15).Content } catch { continue }
-            $Hit = Read-WingetManifest "$Yaml" $Hash
-            $Hit.Id = $Try.Id
-            $Hit.Version = $Ver
-            return $Hit
-        }
-    }
+    $Run = if ("$($One.DisplayIcon)" -match '([^\\"]+)\.exe' -and $Matches[1] -notmatch 'unins|setup|install|msiexec|\{') { $Matches[1] }
+    @{ AppName = $Name; Branch = "$(if ($One.DisplayVersion) { Get-Branch $Name $One.DisplayVersion $Arch })".Trim(); UninstallArgs = "$Args1"; CloseApps = "$Run" }
+}
+
+function Get-SwitchPage($Id, $Name) {    # the page to open to find a silent switch. Studio itself fetches nothing
+    if ($Id -match '^[\w+-]+(\.[\w+-]+)+$') { "https://github.com/microsoft/winget-pkgs/tree/master/manifests/$($Id.Substring(0, 1).ToLower())/$($Id.Replace('.', '/'))" }
+    else { "https://www.bing.com/search?q=$([uri]::EscapeDataString("$Name silent install switch all users".Trim()))" }
 }
 
 function Test-Current($Ast) {    # true if the script has the same matching rules as this Studio
@@ -336,6 +355,17 @@ function Get-Stale($Ast) {    # the safety functions in the script that are miss
         $Has = @($Ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Name }, $true))
         if ($Has.Count -ne 1 -or ($Has[0].Extent.Text -replace '\s+') -ne ($Shared[$Name] -replace '\s+')) { $Name }
     }
+}
+
+$SafeSums = '2e2aba35fc293f31a05043766f9da0c7e8d82be1c3ce653a2f862342eda3a0aa', 'c5c4c6956afeec68b79d995fee54e5e720d14bb2b0707fdf75b131a81e6f166d'    # the functions of script 4.3 (Studio 6.9 to 7.5) and 4.4 (7.6), which are still safe
+
+function Test-Last($Ast) {    # true if its functions are exactly those of an earlier script that is still safe
+    $Has   = @{}
+    foreach ($Part in $Ast.EndBlock.Statements) { if ($Part -is [Management.Automation.Language.FunctionDefinitionAst]) { $Has[$Part.Name] = $Part.Extent.Text -replace '\s+' } }
+    $Names = [string[]]@($Has.Keys)
+    [Array]::Sort($Names, [StringComparer]::Ordinal)
+    $Bytes = [Text.Encoding]::UTF8.GetBytes((@($Names | ForEach-Object { $Has[$_] }) -join "`n"))
+    (-join ([Security.Cryptography.SHA256]::Create().ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') })) -in $SafeSums
 }
 
 function Fill($Text, $Map) {    # fills every @@WORD@@ in one go, so text that has just been put in is never filled again
@@ -374,7 +404,8 @@ function Test-Script($File) {
     $Stale = @(Get-Stale $Ast)
     $Is    = '(?m)^\s+Version:\s+([\d.]+)'
     $Same  = [regex]::Match([IO.File]::ReadAllText($File.FullName), $Is).Groups[1].Value -eq [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'MERO-Deploy-App.ps1')), $Is).Groups[1].Value
-    if     ($Stale -and -not $Same) { Add FAIL 'This is an older script without the latest safety fixes. It can remove the wrong app, or let an ordinary user take over the PC' 'Press More, then Update to a new version, with the same installer. For a removal package, make it again.' }
+    if     ($Stale -and (Test-Last $Ast)) { Add INFO 'Made by Studio 6.9 to 7.6. It is still safe to use. More > Update to a new version gives it the clearer messages of this version' }
+    elseif ($Stale -and -not $Same) { Add FAIL 'This is an older script without the latest safety fixes. It can remove the wrong app, or let an ordinary user take over the PC' 'Press More, then Update to a new version, with the same installer. For a removal package, make it again.' }
     elseif ($Stale)                 { Add WARN "These built-in functions were changed by hand: $($Stale -join ', ')" 'Make sure that was meant. They keep the script safe when it runs as System.' }
 
     # ---- App ----
@@ -383,12 +414,14 @@ function Test-Script($File) {
     $Here = @()
     if (-not $App) { Add FAIL '$AppName is blank' 'Use the name shown in Add or Remove Programs.' }
     else {
-        $Here = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-                                   'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-            Where-Object { Test-AppName $_ $App $S.Branch })
+        $OnPc = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                                   'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue)
+        $Here = @($OnPc | Where-Object { Test-AppName $_ $App $S.Branch })
+        $Near = @($OnPc | Where-Object { "$($_.DisplayName)" -match "^$([regex]::Escape($App.Trim()))(?!\w)" -and -not (Test-AppName $_ $App) } | ForEach-Object { $_.DisplayName } | Select-Object -Unique -First 3)
         if ($Here.Count -gt 1)  { Add WARN "`$AppName '$App' matches $($Here.Count) programs on this PC: $($Here.DisplayName -join ', ')" 'An uninstall would remove all of them. If that is not what you want, make $AppName longer.' }
         elseif ($Here)          { Add PASS "`$AppName matches '$($Here[0].DisplayName)' in Add or Remove Programs" }
-        else                    { Add INFO "'$App' is not installed on this PC, so the name could not be checked against Add or Remove Programs" }
+        elseif (-not $Near)     { Add INFO "'$App' is not installed on this PC, so the name could not be checked against Add or Remove Programs" }
+        if ($Near) { Add $(if ($Here) { 'INFO' } else { 'WARN' }) "On this PC but not matched, because the name has other words in it: $($Near -join ', ')" 'This package will not find or remove it. If it is the same app, use its full name. If it is another product, all is well.' }
     }
     if (-not (Test-Branch $S.Branch)) { Add FAIL "`$Branch '$($S.Branch)' is not a release line" 'Use the start of the version, with the architecture if you like: 8.0 or 8.0 x64. Or leave it blank.' }
     elseif ($S.Branch -and $S.Version -and "$($S.Version)." -notlike "$(("$($S.Branch)" -split ' ')[0]).*") { Add FAIL "`$Branch is $($S.Branch) but `$Version is $($S.Version), so the new version would never be found" 'Make them match.' }
@@ -461,12 +494,17 @@ function Test-Script($File) {
             $Info = Get-InstallerInfo $I
             $Ver  = $Info.Version
             $Kind = Get-InstallerKind $I.FullName
+            $Listed = Get-ListedApp $I.Name
             $Name = $Info.Name
             if ($Info.Sure -and $Name -and $App -and -not (Test-AppName (Get-Entry $Name $Ver) $App) -and -not $Here) { Add WARN "`$AppName is '$App' but this installer looks like '$Name'" 'If Add or Remove Programs shows a different name, the script reports a good install as failed. Use the exact name.' }
             if (-not $S.InstallArgs) { Add FAIL '$InstallArgs is blank, so the install would wait for a click that never comes' $(if ($Kind) { "The installer was made with $($Kind.Name). Try $($Kind.Use)" } else { 'Press Edit script, then Look up switch. Or look on the vendor site: /S, /quiet and /VERYSILENT are the common ones.' }) }
+            elseif ($Info.Mine -and $S.InstallArgs -eq $Info.InstallArgs) { Add PASS "Silent switch $ShowIn is the one you told Studio to remember" }
+            elseif ($Listed -and $S.InstallArgs -eq $Listed.InstallArgs -and $S.InstallArgs -ne $Kind.Use) { Add WARN "Silent switch $ShowIn is from $(if ($Listed.WingetId) { "Microsoft's winget catalogue" } else { "Studio's list of common apps" }). It has not been tried with Studio" "Test it first, in Sandbox or on a test PC.$(if ($S.InstallArgs -match 'accept|eula') { ' It also accepts the licence of the vendor for you, so read that.' })" }
             elseif (-not $Kind)      { Add INFO "Silent switch is $ShowIn. The installer type was not recognised, so test it by hand" }
             elseif ($S.InstallArgs -match $Kind.Match) { Add PASS "Silent switch $ShowIn is right for this installer ($($Kind.Name))" }
             else                     { Add WARN "Silent switch $ShowIn does not look right for this installer ($($Kind.Name))" "Try $($Kind.Use) (capitals can matter)." }
+            if ($S.InstallArgs -and $Listed.Everyone -and "$($S.InstallArgs)".IndexOf($Listed.Everyone, [StringComparison]::OrdinalIgnoreCase) -lt 0) { Add WARN 'This installer can install just for one person or for everyone, and the install box does not say which' "Press Edit script and add $($Listed.Everyone) to it$(if ($S.InstallArgs -match '(^|\s)/D=') { ', before /D=' }). Intune installs as System, so without it your users may never see the app." }
+            elseif ($Listed.Scope -eq 'user') { Add WARN 'winget lists this installer as one that only installs for one user, and Intune installs as System' 'Look on the vendor site for an .msi, or an installer for all users or for business.' }
             if (-not $S.UninstallArgs) { Add WARN '$UninstallArgs is blank, so the uninstall only works if the app has its own silent command' 'Set the silent switch for the uninstaller.' }
             if ($S.Transform) { Add INFO "`$Transform is $($S.Transform), but a transform only works with an .msi, so the script ignores it" }
             $Sfx = Get-SelfExtractor $I.FullName
@@ -538,11 +576,15 @@ function Test-Script($File) {
     if ($Here -and $Want) {
         $Top = $Here | Sort-Object { Get-Ver $_.DisplayVersion } | Select-Object -Last 1
         $Now = Get-Ver $Top.DisplayVersion
-        if ($Now -ge $Want) { Add INFO "On this PC: $($Top.DisplayVersion) is installed, so the install would skip" }
+        if ($S.GoBack -and $Now -gt $Want) { Add INFO "On this PC: $($Top.DisplayVersion) is installed, so it would be removed and $($S.Version) put on" }
+        elseif ($Now -ge $Want) { Add INFO "On this PC: $($Top.DisplayVersion) is installed, so the install would skip" }
         elseif ($Now)       { Add INFO "On this PC: $($Top.DisplayVersion) is installed, so the install would go ahead" }
     }
 
     # Old versions
+    if ($S.GoBack -and -not $S.Version) { Add FAIL '$GoBack is on but $Version is blank, so it is not known which version to go back to' 'Press Edit script and type the version, or untick Go back.' }
+    elseif ($S.GoBack -and -not $S.Branch -and $App -and (Get-Branch $App '1.0' 'x64')) { Add FAIL "This would remove every newer version of $App, because `$GoBack is on and `$Branch is blank" 'Press Edit script and set the release line, such as 8.0 x64, or untick Go back.' }
+    elseif ($S.GoBack) { Add WARN "Goes back to $($S.Version): a newer one is removed first, and Detect.ps1 looks for exactly this version" 'Do not use it for an app that updates itself, or Intune and the app will keep undoing each other. Untick it when the newer version is safe again.' }
     $IsMsi = $I.Extension -eq '.msi'
     $Other = $Here | Where-Object { ($_.WindowsInstaller -eq 1) -ne $IsMsi } | Select-Object -First 1    # put on by the other kind of installer
     if ($I -and $Other -and -not $S.RemoveOld) { Add WARN "'$($Other.DisplayName)' on this PC came from an $(if ($IsMsi) { '.exe' } else { '.msi' }), so this $($I.Extension) will not replace it and both could be listed" $(if ($IsMsi) { 'Set $RemoveOld to $true, and $UninstallArgs to the silent switch of the old version, often /S.' } else { 'Set $RemoveOld to $true.' }) }
@@ -612,7 +654,7 @@ function Test-Script($File) {
         $Fixer = Join-Path (Split-Path $Folder) "Remediation\$($Pair[0])\Remediate.ps1"
         if ((Test-Standard) -and (Test-Path -LiteralPath $Fixer) -and -not ([IO.File]::ReadAllText((Get-Item -LiteralPath $Fixer).FullName) -replace '\s+').Contains(($Shared[$Pair[1]] -replace '\s+'))) { Add WARN "The scripts in Remediation\$($Pair[0]) were made by an older Studio, without the latest safety fixes" "Press More, then $($Pair[2]), and upload them to Intune again." }
     }
-    Test-Detection $App "$($S.Version)" "$($S.Branch)" $Remove (Test-Current $Ast)
+    Test-Detection $App "$($S.Version)" "$($S.Branch)" $Remove (Test-Current $Ast) ($S.GoBack -eq $true)
 
     # ---- For Intune ----
     $script:Pack = @{ Name = ("$App $($S.Version)" -replace '[\\/:*?"<>|]').Trim(); Script = $File.Name; Silent = $Ast.ParamBlock.Parameters.Name.VariablePath.UserPath -contains 'Silent'; App = $App; Version = "$($S.Version)"; Set = $S; Remove = $Remove; Installer = $I; Hash = $Hash; Signer = $Signer; Vendor = "$($Here[0].Publisher)"; Ast = $Ast }
@@ -634,7 +676,7 @@ function Test-Script($File) {
     else { Add-Intune 'Detection rule' "File version of the app's main .exe, greater than or equal to $(if ($Want) { $S.Version } else { 'the version you deploy' })" }
 }
 
-function Test-Detection($App, $Version, $Branch, $Remove, $Current) {    # Detect.ps1 must be sound and look for the same thing as the script
+function Test-Detection($App, $Version, $Branch, $Remove, $Current, $Exact) {    # Detect.ps1 must be sound and look for the same thing as the script
     $File = Join-Path (Split-Path $Folder) 'Detection\Detect.ps1'
     if (-not (Test-Standard) -or -not (Test-Path -LiteralPath $File)) { return }
     $script:Group = 'Detection'
@@ -645,7 +687,7 @@ function Test-Detection($App, $Version, $Branch, $Remove, $Current) {    # Detec
     if ($Errors) { Add FAIL "Detect.ps1 has a mistake on line $($Errors[0].Extent.StartLineNumber): $($Errors[0].Message)" $Fix; return }
     if ($Text -notlike '# Intune detection script -*') { Add INFO 'Detect.ps1 is your own, so check by hand that it matches the name and version'; return }
     if ($Current -and ($Remove -or $Version)) {    # made by this Studio, so it must be exactly what Studio would write now
-        $Want = if ($Remove) { Get-DetectText $App '' $Branch -Gone } else { Get-DetectText $App $Version $Branch }
+        $Want = if ($Remove) { Get-DetectText $App '' $Branch -Gone } else { Get-DetectText $App $Version $Branch -Exact $Exact }
         if (($Text -replace '\r\n', "`n").Trim() -eq ($Want -replace '\r\n', "`n").Trim()) { Add PASS 'Detect.ps1 matches the script' }
         else { Add FAIL 'Detect.ps1 does not match the script, so Intune could report the wrong result' $Fix }
         return
@@ -783,7 +825,7 @@ Write-Host "`nLogs are in C:\Windows\Logs\Software. Close the Sandbox when you a
 function New-SandboxTest($Old, $OldArgs, $Online) {    # returns the .wsb file to open. $Old = an older installer to put on first
     $Temp = New-TempFolder
     Copy-Package (Join-Path $Temp 'Package')
-    if ($Pack.Remove -or $Pack.Version) { Set-Content (Join-Path $Temp 'Detect.ps1') $(if ($Pack.Remove) { Get-DetectText $Pack.App '' $Pack.Set.Branch -Gone } else { Get-DetectText $Pack.App $Pack.Version $Pack.Set.Branch }) -Encoding UTF8 }
+    if ($Pack.Remove -or $Pack.Version) { Set-Content (Join-Path $Temp 'Detect.ps1') $(if ($Pack.Remove) { Get-DetectText $Pack.App '' $Pack.Set.Branch -Gone } else { Get-DetectText $Pack.App $Pack.Version $Pack.Set.Branch -Exact ($Pack.Set.GoBack -eq $true) }) -Encoding UTF8 }
     $Steps = @()
     if ($Old) {
         New-Item (Join-Path $Temp 'Old') -ItemType Directory | Out-Null
@@ -836,19 +878,25 @@ function Get-InstallerInfo($File) {    # name, vendor, version and process, from
                          'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -match $Look } | Sort-Object { $_.DisplayName.Length } | Select-Object -First 1
     }
+    $Listed = if ($File.Extension -eq '.exe') { Get-ListedApp "$($File.BaseName).exe" }
+    $Mine   = Get-MyApp $File    # yours win over every other list
     if ($File.Extension -ne '.msi' -or -not $Info.Name) {    # an .msi always knows its own name
-        if     ($Known) { $Info.Name = $Known.AppName }
-        elseif ($Here)  { $Info.Name = $Here.DisplayName }
+        if     ($Known.AppName) { $Info.Name = $Known.AppName }
+        elseif ($Here)          { $Info.Name = $Here.DisplayName }
+        elseif (-not $Info.Name -and $Listed) { $Info.Name = $Listed.AppName }
     }
+    if ($Mine.AppName) { $Info.Name = $Mine.AppName }
+    if ($Mine.Vendor)  { $Info.Vendor = $Mine.Vendor }
     if (-not $Info.Vendor) { $Info.Vendor = if ($Known) { $Known.Vendor } elseif ($Here.Publisher) { $Here.Publisher } else { Get-Signer $File.FullName } }
-    $Info.CloseApps = if ($Known) { $Known.CloseApps } elseif ($Here.DisplayIcon -match '([^\\"]+)\.exe' -and $Matches[1] -notmatch 'unins|setup|install|msiexec') { $Matches[1] }
-    $Info.UninstallArgs = $Known.UninstallArgs
-    $Info.InstallArgs   = $Known.InstallArgs
-    $Info.WingetId      = $Known.WingetId
-    $Info.MsiArgs       = $Known.MsiArgs
+    $Info.CloseApps = if ($Mine.CloseApps) { $Mine.CloseApps } elseif ($Known) { $Known.CloseApps } elseif ($Here.DisplayIcon -match '([^\\"]+)\.exe' -and $Matches[1] -notmatch 'unins|setup|install|msiexec') { $Matches[1] }
+    $Info.UninstallArgs = if ($Mine.UninstallArgs) { $Mine.UninstallArgs } elseif ($Known.UninstallArgs) { $Known.UninstallArgs } else { $Listed.UninstallArgs }
+    $Info.InstallArgs   = if ($Mine.InstallArgs -and $File.Extension -ne '.msi') { $Mine.InstallArgs } elseif ($Known.InstallArgs) { $Known.InstallArgs } else { $Listed.InstallArgs }    # Known apps.csv is ours and yours, so it wins
+    $Info.WingetId      = if ($Known.WingetId)    { $Known.WingetId }    else { $Listed.WingetId }
+    $Info.MsiArgs       = if ($Mine.InstallArgs) { $Mine.InstallArgs } else { $Known.MsiArgs }
+    $Info.Mine          = [bool]$Mine
     if (-not $Info.Name) { $Info.Name = $Short; $Info.Sure = $false }    # only a guess
 
-    $Info.Name = ("$($Info.Name)".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$').TrimEnd(' -')
+    if ($Mine.AppName) { $Info.Name = $Mine.AppName } else { $Info.Name = ("$($Info.Name)".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$').TrimEnd(' -') }
     $Info.Version = if (Get-VerText $Info.Version) { (Get-VerText $Info.Version) -replace '^(\d+\.\d+.*?)(\.0+)+$', '$1' }    # 26.01.00.0 is 26.01
     if ($File.Extension -ne '.msi') {    # Windows lists the version with all its dots, so that is the one to look for
         $Info.Named = Get-VerText $File.BaseName
@@ -884,7 +932,7 @@ function Get-Suggestion($Path) {    # the settings for a new package
         AppName       = $Info.Name
         Version       = $Info.Version
         Arch          = $Arch
-        InstallArgs   = if ($File.Extension -eq '.msi') { "$($Info.MsiArgs)" } elseif ($Info.InstallArgs) { "$($Info.InstallArgs)" } else { "$($Kind.Use)" }    # Known apps.csv first, then the installer type
+        InstallArgs   = if ($File.Extension -eq '.msi') { "$($Info.MsiArgs)" } elseif ($Info.InstallArgs) { "$($Info.InstallArgs)" } else { "$($Kind.Use)" }    # My apps.csv first, then Known apps.csv, Winget apps.csv and the installer type
         UninstallArgs = if ($Info.UninstallArgs) { $Info.UninstallArgs } else { "$($Kind.Use -replace '/s /v"/qn"', '/s')" }
         RemoveOld     = if ($Line) { 'No' } else { 'Yes' }    # a leftover old version is what scanners keep flagging, but runtimes look after their own
         Transform     = ''
@@ -897,13 +945,14 @@ function Assert-Setting($Set) {    # stops before anything is made with a versio
     foreach ($Key in $Set.Keys) { if ("$($Set[$Key])" -match '[\x00-\x1F]') { throw "$Key has a line break or another hidden character in it. Type it again by hand." } }
     if ($Set.ContainsKey('Version') -and -not (Test-Version "$($Set.Version)".Trim())) { throw "'$($Set.Version)' is not a version number. It needs two to four numbers and nothing else, like 3.0 or 3.0.24." }
     if (-not (Test-Branch "$($Set.Branch)".Trim())) { throw "'$($Set.Branch)' is not a release line. Use the start of the version, such as 8.0 or 8.0 x64, or leave it blank." }
+    if ("$($Set.GoBack)" -like 'y*' -and -not "$($Set.Branch)".Trim() -and (Get-Branch "$($Set.AppName)" '1.0' 'x64')) { throw "$($Set.AppName) can have several versions side by side, and going back would remove every newer one. Set the release line, such as 8.0 x64, or untick Go back." }
     if ("$($Set.RemoveOld)" -like 'y*' -and -not "$($Set.Branch)".Trim() -and (Get-Branch "$($Set.AppName)" '1.0' 'x64')) { throw "$($Set.AppName) can have several versions side by side, and this would remove every older one. Set the release line, such as 8.0 x64, or turn off Remove older versions." }
 }
 
 function Plain($Text) { "$Text" -replace '[<>]' -replace '\s+', ' ' }    # safe to put in a comment
 
-function Get-DetectText($App, $Version, $Branch, [switch]$Gone) {
-    Fill $(if ($Gone) { $DetectGone } else { $Detect }) @{ '@@NAME@@' = Plain $App; '@@MATCHING@@' = $Matching; '@@APP@@' = Quote $App; '@@VERSION@@' = Quote $Version; '@@BRANCH@@' = Quote $Branch }
+function Get-DetectText($App, $Version, $Branch, [switch]$Gone, $Exact) {    # $Exact = this version and nothing newer, for a package that goes back
+    Fill $(if ($Gone) { $DetectGone } elseif ($Exact) { $DetectExact } else { $Detect }) @{ '@@NAME@@' = Plain $App; '@@MATCHING@@' = $Matching; '@@APP@@' = Quote $App; '@@VERSION@@' = Quote $Version; '@@BRANCH@@' = Quote $Branch }
 }
 
 function New-Package($Path, $Set, $In) {    # makes the standard folders and returns the Package one
@@ -1054,7 +1103,7 @@ function New-RemovalPackage($Set, $In) {    # the same script, switched to only 
     $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1')).Replace('Installs or uninstalls APPNAME.', 'Takes APPNAME off the PC.').Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('MERO-Deploy-App', "MERO-Deploy-Remove$Slug").Replace('INSTALLER', '(none needed)').Replace('APPNAME', (Plain $Set.AppName))
     [IO.File]::WriteAllText($File, $Text, (New-Object Text.UTF8Encoding $true))
     $Close = @($Set.CloseApps -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ } | ForEach-Object { Quote $_ }) -join ','
-    Write-Script $File @{ AppName = Quote $Set.AppName; Branch = Quote $Set.Branch; Installer = "''"; InstallArgs = "''"; UninstallArgs = Quote $Set.UninstallArgs; CloseApps = $(if ($Close) { $Close } else { "''" }); RemoveOnly = '$true'; Developer = $Set.Developer }
+    Write-Script $File @{ AppName = Quote $Set.AppName; Branch = Quote $Set.Branch; Installer = "''"; InstallArgs = "''"; UninstallArgs = Quote $Set.UninstallArgs; CloseApps = $(if ($Close) { $Close } else { "''" }); RemoveOnly = '$true'; WindowTitle = "'Software removal'"; Developer = $Set.Developer }
     Set-Content -LiteralPath (Join-Path (Join-Path $Root 'Detection') 'Detect.ps1') (Get-DetectText $Set.AppName '' $Set.Branch -Gone) -Encoding UTF8
     Copy-Item (Get-CompanyLogo (Join-Path $Template 'Logo.png')) (Join-Path $New 'Logo.png')
     [void](New-RunFile $New)
@@ -1302,6 +1351,17 @@ if ($App) { Write-Output 'confirmed'; exit 0 }
 exit 1
 '@
 
+$DetectExact = @'
+# Intune detection script - @@NAME@@ @@VERSION@@ and nothing newer
+@@MATCHING@@
+
+$App = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                          'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    Where-Object { Test-AppName $_ @@APP@@ @@BRANCH@@ } | ForEach-Object { Get-Ver $_.DisplayVersion } | Sort-Object)
+if ($App -and $App[-1] -eq (Get-Ver @@VERSION@@)) { Write-Output 'confirmed'; exit 0 }
+exit 1
+'@
+
 # ---- Recipe ----
 function Hide-Step($Code) {    # your own steps, as they are safe to print. Every piece of text in them is hidden unless it is known to be harmless: a path, a registry key, a program, or a switch that Hide-Value knows. Comments are left out
     $Tokens = $Errors = $null
@@ -1382,7 +1442,7 @@ function New-Recipe($Ans) {    # returns the finished recipe
         @('Installer', $Pack.Installer.Name, 'mono'), @('Signed by', $Pack.Signer), @('SHA-256', $Pack.Hash, 'mono')))
     $Page += '<h2>Intune settings</h2>' + (Table (@($Intune | Where-Object { $_.Name -ne 'App' } | ForEach-Object { , @($_.Name, $_.Value, 'mono') }) + @(, @('Assignment groups', "$($Group)_Test`n$($Group)_Prod", 'mono'))))
     $Page += '<h2>How it behaves</h2>' + (Table @(@('Closes', ($Set.CloseApps -join ', ')), @('Warning', "$([Math]::Round($Set.WarnSeconds / 60, 1)) minutes, then the app is closed"), @('Deferrals', $Set.MaxDefers),
-        @('Removes old versions', $(if ($Set.RemoveOld) { 'Yes' } else { 'No' })), @('Log', "C:\Windows\Logs\Software\$($Pack.App -replace '\W', '_')_$(if ($Pack.Remove) { 'Uninstall' } else { 'Install' }).log", 'mono')))
+        @('Removes old versions', "$(if ($Set.RemoveOld) { 'Yes' } else { 'No' })$(if ($Set.GoBack) { '. Goes back to this version from a newer one' })"), @('Log', "C:\Windows\Logs\Software\$($Pack.App -replace '\W', '_')_$(if ($Pack.Remove) { 'Uninstall' } else { 'Install' }).log", 'mono')))
     if ($Own) { $Page += '<h2>Extra steps in this package</h2>' + (Table $Own) }
     if ($Pack.Remove) { $Page += '<h2>Build it again</h2>' + (Steps @('Open the package in MERO Deploy Studio and clear anything marked FAIL.', 'Press Test in Sandbox and pick an installer for the app, to see it taken off.', 'Press Wrap for Intune.', 'Add the .intunewin to Intune as a Windows app (Win32) with the settings above.', "Assign it as Required to $($Group)_Test first, then $($Group)_Prod.")) }
     else { $Page += '<h2>Build it again</h2>' + (Steps @("Download $($Pack.Installer.Name) from the vendor and check its SHA-256 matches the one above.", "Put it in the Files folder beside $($Pack.Script).",
@@ -1493,11 +1553,11 @@ function Write-Script($Path, $Data) {    # $Data holds PowerShell code for setti
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $true))
 }
 
-function Update-Detection($App, $Version, $Branch) {    # keep Detect.ps1 in step, if it is the one Studio wrote
+function Update-Detection($App, $Version, $Branch, $Exact) {    # keep Detect.ps1 in step, if it is the one Studio wrote
     $File = Join-Path (Join-Path (Split-Path $Folder) 'Detection') 'Detect.ps1'
     if ($Pack.Remove -and (Test-Standard)) { Set-Content -LiteralPath $File (Get-DetectText $App '' $Branch -Gone) -Encoding UTF8; return }
     if ((Test-Standard) -and $Version -and (Test-Path -LiteralPath $File) -and (Get-Content -LiteralPath $File -TotalCount 1) -like '# Intune detection script -*') {
-        Set-Content -LiteralPath $File (Get-DetectText $App $Version $Branch) -Encoding UTF8
+        Set-Content -LiteralPath $File (Get-DetectText $App $Version $Branch -Exact $Exact) -Encoding UTF8
     }
 }
 
@@ -1641,7 +1701,7 @@ function Test-AllPackage($Path) {    # checks them all and returns one page
         $Text = if ($Pack) { [IO.File]::ReadAllText((Join-Path $Dir $Pack.Script)) }
         $Made = if ($Text -match '(?m)^\s+Version:\s+([\d.]+)') { [version]$Matches[1] }
         [pscustomobject]@{ Folder = $Dir; Name = $(if ($Pack) { Get-PackageName } else { Split-Path $Dir -Leaf }); Fails = $Fails; Warns = @($Rows | Where-Object { $_.State -eq 'WARN' }).Count
-                           First = (@($Rows | Where-Object { $_.State -eq 'FAIL' }) + @($Rows | Where-Object { $_.State -eq 'WARN' }) | Select-Object -First 1).Text; Old = ($Made -and $Made -lt $Newest) }
+                           First = (@($Rows | Where-Object { $_.State -eq 'FAIL' }) + @($Rows | Where-Object { $_.State -eq 'WARN' }) | Select-Object -First 1).Text; Old = ($Made -and $Made -lt $Newest -and $Made -lt [version]'4.3') }    # 4.3 is still safe
     })
     $Bad  = @($Found | Where-Object { $_.Fails })
     $Look = @($Found | Where-Object { -not $_.Fails -and $_.Warns })
@@ -1903,9 +1963,9 @@ $Styles = @'
 <Style x:Key="Stop" TargetType="Button">
  <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="Background" Value="Transparent"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource Ring}"/>
  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-  <Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="0,3,0,0" CornerRadius="8,8,0,0" Padding="6,9,6,13"><ContentPresenter/></Border>
+  <Grid><Border x:Name="H" Background="#1FFFFFFF" CornerRadius="8,8,0,0" Opacity="0" IsHitTestVisible="False"/><Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="0,3,0,0" CornerRadius="8,8,0,0" Padding="6,9,6,13"><ContentPresenter/></Border></Grid>
   <ControlTemplate.Triggers>
-   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#1FFFFFFF"/></Trigger>
+   %GLOW%
    <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="#8B94A3"/></Trigger>
    <Trigger Property="Tag" Value="on"><Setter TargetName="B" Property="Background" Value="{DynamicResource TAB}"/><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/><Setter Property="Foreground" Value="{DynamicResource TEXT}"/></Trigger>
   </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
@@ -1913,12 +1973,12 @@ $Styles = @'
 <Style x:Key="Head" TargetType="Button">
  <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Height" Value="32"/><Setter Property="Margin" Value="4,0,0,0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource Ring}"/>
  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-  <Border x:Name="B" Background="Transparent" CornerRadius="5" Padding="11,0,11,1"><StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+  <Grid><Border x:Name="H" Background="#1FFFFFFF" CornerRadius="5" Opacity="0" IsHitTestVisible="False"/><Border x:Name="B" Background="Transparent" CornerRadius="5" Padding="11,0,11,1"><StackPanel Orientation="Horizontal" VerticalAlignment="Center">
    <TextBlock FontFamily="Segoe MDL2 Assets" Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontSize="14" FontWeight="Normal" VerticalAlignment="Center"/>
-   <ContentPresenter x:Name="C" VerticalAlignment="Center" Margin="8,0,0,0"/></StackPanel></Border>
+   <ContentPresenter x:Name="C" VerticalAlignment="Center" Margin="8,0,0,0"/></StackPanel></Border></Grid>
   <ControlTemplate.Triggers>
    <Trigger Property="Content" Value="{x:Null}"><Setter TargetName="C" Property="Visibility" Value="Collapsed"/></Trigger>
-   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#1FFFFFFF"/></Trigger>
+   %GLOW%
   </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
 </Style>
 
@@ -1930,7 +1990,7 @@ $Styles = @'
    <ContentPresenter VerticalAlignment="Center"/></StackPanel></Border>
   <ControlTemplate.Triggers>
    <Trigger Property="Tag" Value="{x:Null}"><Setter TargetName="G" Property="Visibility" Value="Collapsed"/></Trigger>
-   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.88"/></Trigger>
+   %DIM%
    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="{DynamicResource TEXT}"/></Trigger>
    <Trigger Property="IsEnabled" Value="False"><Setter TargetName="B" Property="Background" Value="{DynamicResource SOFT}"/><Setter Property="Foreground" Value="{DynamicResource MUTE}"/></Trigger>
   </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
@@ -1947,12 +2007,21 @@ $Styles = @'
    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/></Trigger>
   </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
 </Style>
+<Style x:Key="Pick" TargetType="Button">
+ <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="Foreground" Value="{DynamicResource TEXT}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+  <Grid><Border x:Name="H" Background="{DynamicResource SOFT}" CornerRadius="5" Opacity="0" IsHitTestVisible="False"/><Border x:Name="B" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="5" Padding="11,8,11,9"><ContentPresenter/></Border></Grid>
+  <ControlTemplate.Triggers>
+   %GLOW%
+   <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
 <Style x:Key="Icon" TargetType="Button">
  <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="Width" Value="26"/><Setter Property="Height" Value="26"/><Setter Property="Foreground" Value="{DynamicResource MUTE}"/><Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="12"/><Setter Property="VerticalAlignment" Value="Top"/>
  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-  <Border x:Name="B" Background="Transparent" CornerRadius="5"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+  <Grid><Border x:Name="H" Background="{DynamicResource LINE}" CornerRadius="5" Opacity="0" IsHitTestVisible="False"/><Border x:Name="B" Background="Transparent" CornerRadius="5"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border></Grid>
   <ControlTemplate.Triggers>
-   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource LINE}"/></Trigger>
+   %GLOW%
    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource LINE}"/></Trigger>
   </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
 </Style>
@@ -2030,7 +2099,7 @@ $MainXaml = @'
   <TextBlock x:Name="Path" Foreground="#C8CED8" FontFamily="Consolas" FontSize="12.5" VerticalAlignment="Center" Margin="14,4,12,0" TextTrimming="CharacterEllipsis"/>
  </DockPanel>
  <Grid x:Name="Route">
-  <Grid VerticalAlignment="Top" Margin="0,27,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8*"/><ColumnDefinition/></Grid.ColumnDefinitions><Border Grid.Column="1" Height="4" Background="{DynamicResource RAIL}"/></Grid>
+  <Grid VerticalAlignment="Top" Margin="0,27,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8*"/><ColumnDefinition/></Grid.ColumnDefinitions><Border Grid.Column="1" Height="4" Background="{DynamicResource RAIL}"/><Border x:Name="Done" Grid.Column="1" Height="4" Background="#FF5A1F"/></Grid>
   <UniformGrid Rows="1">%STOPS%</UniformGrid>
  </Grid>
 </StackPanel></Border>
@@ -2110,6 +2179,29 @@ $MsiXaml = @'
 '@
 
 # ---- Windows and dialogs ----
+# Movement: short, and only to show what changed. None at all if animation is turned off in Windows
+$Motion = try { [bool][Windows.SystemParameters]::ClientAreaAnimation } catch { $false }
+
+function Get-HoverXaml($Part, $In, $Out) {    # a button that changes gently as the mouse goes over it
+    $Go = { param($To) "<BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName='$Part' Storyboard.TargetProperty='Opacity' To='$To' Duration='0:0:$(if ($Motion) { '0.13' } else { '0' })'/></Storyboard></BeginStoryboard>" }
+    "<Trigger Property='IsMouseOver' Value='True'><Trigger.EnterActions>$(& $Go $In)</Trigger.EnterActions><Trigger.ExitActions>$(& $Go $Out)</Trigger.ExitActions></Trigger>"
+}
+$Styles = $Styles.Replace('%GLOW%', (Get-HoverXaml 'H' '1' '0')).Replace('%DIM%', (Get-HoverXaml 'B' '0.86' '1'))
+
+function Move-Part($Thing, $Property, $From, $To, $Time) {    # goes from one value to another. It always ends on the second, even if the movement cannot be shown
+    $Thing.SetValue($Property, $To)
+    if (-not $Motion) { return }
+    try {
+        $Go = if ($To -is [Windows.Rect]) { New-Object Windows.Media.Animation.RectAnimation } else { New-Object Windows.Media.Animation.DoubleAnimation }
+        $Go.From = $From; $Go.To = $To
+        $Go.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds($Time))
+        $Go.FillBehavior = 'Stop'
+        $Go.EasingFunction = New-Object Windows.Media.Animation.CubicEase    # quick at first, then settles
+        $Thing.BeginAnimation($Property, $Go)
+    }
+    catch { }
+}
+
 function New-Window($Xaml) {    # returns the window and everything in it that has a name
     $Brushes = ($Looks[$Look].GetEnumerator() | ForEach-Object { "<SolidColorBrush x:Key=`"$($_.Key)`" Color=`"$($_.Value)`"/>" }) -join ''
     $Window  = [Windows.Markup.XamlReader]::Parse($Xaml.Replace('%HEAD%', $Head).Replace('%RES%', $Brushes + $Styles))
@@ -2195,21 +2287,79 @@ function Select-Folder($Text, $Start) {
 
 function Select-Installer($Title) { Select-File $Title 'Installers (*.exe;*.msi)|*.exe;*.msi' }
 
-function Get-OnlineSwitch($Path, $Name, $Version) {    # looks the switch up, asks, and returns it if they say yes
-    [Windows.Input.Mouse]::OverrideCursor = [Windows.Input.Cursors]::Wait
-    try { $Hit = Find-WingetSwitch $Path $Name.Trim() $Version.Trim() } catch { $Hit = $null }
-    [Windows.Input.Mouse]::OverrideCursor = $null
-    if (-not $Hit) { [void](Say "Nothing found for '$Name' $Version in Microsoft's winget catalogue.`n`nThis needs the internet, and for an app Studio does not know it needs winget on this PC. Check the app name and version, or look on the vendor's site." 'Warning'); return }
-    if (-not $Hit.Silent) { [void](Say "winget lists $($Hit.Id) $($Hit.Version) as installer type '$($Hit.InstallerType)' but gives no silent switch. Look on the vendor's site." 'Warning'); return }
-    $Sure = if ($Hit.Exact) { 'It is exactly your file (same SHA-256).' } else { 'Your exact file is not listed, so this comes from another build of the same app.' }
-    if ((Say "winget lists $($Hit.Id) $($Hit.Version).`n$Sure`n`nSilent switch:  $($Hit.Silent)`n`nUse it? Test in Sandbox before you deploy." 'Question' 'YesNo') -eq 'Yes') { $Hit.Silent }
+function Get-SwitchNote($Path) {    # the most likely silent switch and where it comes from
+    $Info = Get-InstallerInfo (Get-Item -LiteralPath $Path)
+    $Kind = Get-InstallerKind $Path
+    if     ($Info.Mine -and $Info.InstallArgs) { @{ Id = $Info.WingetId; Use = $Info.InstallArgs; Why = 'You told Studio to remember this one.' } }
+    elseif ($Info.InstallArgs)                 { @{ Id = $Info.WingetId; Use = $Info.InstallArgs; Why = "It is on Studio's lists." } }
+    elseif ($Kind)                             { @{ Id = $Info.WingetId; Use = $Kind.Use; Why = "It is the usual one for an installer made with $($Kind.Name), which this is." } }
+    else                                       { @{ Id = $Info.WingetId; Use = ''; Why = '' } }
 }
 
-function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find) {    # a small form, returns false if cancelled
+function Open-SwitchPage($Path, $Name) {    # says the switch, offers the page to check it on, and returns the switch
+    $Note = Get-SwitchNote $Path
+    $Page = Get-SwitchPage $Note.Id $Name
+    $Text = if ($Note.Use) { "Silent switch:  $($Note.Use)`n`n$($Note.Why) Test it in Sandbox before you deploy.`n`n" } else { "Studio does not know the silent switch for this one.`n`n" }
+    $Text += if ($Note.Id) { "Open the page for $($Note.Id) in Microsoft's winget catalogue to check it?`n`nThere, open the newest version, then the file that ends in installer.yaml. Look for Silent and Custom. If there is no Silent line, look at InstallerType: nullsoft is /S, inno is /VERYSILENT /NORESTART, burn is /quiet /norestart." }
+             else          { "Search the web for '$Name' to $(if ($Note.Use) { 'check' } else { 'find' }) it? Use the vendor's own page if there is one." }
+    if ((Say $Text 'Question' 'YesNo') -eq 'Yes') { Start-Process $Page }
+    $Note.Use
+}
+
+$PickXaml = @'
+<Window %HEAD% Title="Pick an app on this PC" Width="620" Height="600" MinWidth="460" MinHeight="380" ShowInTaskbar="False" WindowStartupLocation="CenterOwner">
+<Window.Resources>%RES%</Window.Resources>
+<DockPanel Margin="22,18,12,14">
+ <DockPanel DockPanel.Dock="Top" Margin="0,0,10,10"><TextBlock Text="Find" VerticalAlignment="Center" Margin="0,0,10,0"/><TextBox x:Name="Find"/></DockPanel>
+ <TextBlock x:Name="Total" DockPanel.Dock="Bottom" Foreground="{DynamicResource MUTE}" FontSize="12" Margin="0,10,10,0"/>
+ <ScrollViewer x:Name="Scroll" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="List" Margin="0,0,10,0"/></ScrollViewer>
+</DockPanel></Window>
+'@
+
+function Show-Installed {    # a list of the apps on this PC, returns the one they press
+    $D    = New-Window $PickXaml
+    $Got  = @{ Is = $null }
+    $Apps = @(Get-Installed)
+    foreach ($One in $Apps) {
+        $B = New-Object Windows.Controls.Button
+        $B.Content = "$($One.DisplayName)$(if ($One.DisplayVersion -and "$($One.DisplayName)" -notlike "*$($One.DisplayVersion)*") { "   $($One.DisplayVersion)" })"
+        $B.Style   = $D.Window.FindResource('Link')
+        $B.Tag     = $One
+        $B.Margin  = '0,7,0,0'
+        $B.SetResourceReference([Windows.Controls.Control]::ForegroundProperty, 'TEXT')
+        $B.Add_Click({ $Got.Is = $this.Tag; $D.Window.Close() })
+        [void]$D.List.Children.Add($B)
+    }
+    $D.Total.Text = "$($Apps.Count) apps installed for everyone on this PC"
+    $D.Find.Add_TextChanged({
+        $Look1 = $D.Find.Text.Trim()
+        $Left  = 0
+        foreach ($B in $D.List.Children) { $Is = -not $Look1 -or "$($B.Content)".IndexOf($Look1, [StringComparison]::OrdinalIgnoreCase) -ge 0; $B.Visibility = if ($Is) { 'Visible' } else { 'Collapsed' }; $Left += [int]$Is }
+        $D.Total.Text = "$Left of $($D.List.Children.Count) apps"
+    })
+    $D.Window.Add_Loaded({ [void]$D.Find.Focus() })
+    [void](Show-Dialog $D.Window)
+    $Got.Is
+}
+
+function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find, [switch]$Installed) {    # a small form, returns false if cancelled
     $D = New-Window $AskXaml
     $D.Window.Title     = $Title
     $D.Window.MaxHeight = [Windows.SystemParameters]::WorkArea.Height - 30    # small screen: the boxes scroll, so the button can always be reached
     $Boxes = @{}
+    if ($Installed) {    # offer to fill the form in from an app on this PC
+        $Pick = New-Object Windows.Controls.Button
+        $Pick.Content = 'Pick an app on this PC...'
+        $Pick.Style   = $D.Window.FindResource('Line')
+        $Pick.Margin  = '0,0,0,14'
+        $Pick.Add_Click({
+            $One = Show-Installed
+            if (-not $One) { return }
+            $Guess = Get-RemovalGuess $One
+            foreach ($Name in $Guess.Keys) { if ($Boxes[$Name]) { $Boxes[$Name].Text = "$($Guess[$Name])" } }
+        })
+        [void]$D.Fields.Children.Add($Pick)
+    }
     foreach ($Field in $Fields) {    # name, label, height
         $Label = New-Object Windows.Controls.TextBlock
         $Label.Text         = $Field[1]
@@ -2227,10 +2377,10 @@ function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find)
     }
     if ($Find -and $Boxes.InstallArgs) {    # an .exe: offer to look its silent switch up
         $Seek = New-Object Windows.Controls.Button
-        $Seek.Content = 'Look up the silent switch online (winget)'
+        $Seek.Content = 'Look up the silent switch'
         $Seek.Style   = $D.Window.FindResource('Line')
         $Seek.Margin  = '0,0,0,12'
-        $Seek.Add_Click({ $New = Get-OnlineSwitch $Find $Boxes.AppName.Text $Boxes.Version.Text; if ($New) { $Boxes.InstallArgs.Text = $New } })
+        $Seek.Add_Click({ $Use = Open-SwitchPage $Find $Boxes.AppName.Text; if ($Use -and -not $Boxes.InstallArgs.Text.Trim()) { $Boxes.InstallArgs.Text = $Use } })
         [void]$D.Fields.Children.Add($Seek)
     }
     $D.Ok.Content = $OkText
@@ -2347,7 +2497,7 @@ $EditFields = @(    # heading, then name, label, hint, kind
     @('The app',         @('AppName', 'App name', 'As shown in Add or Remove Programs', 'text'), @('Version', 'Version you are deploying', 'Numbers only, such as 3.0.24', 'text'), @('Branch', 'One release line only', 'Such as 8.0 x64, or blank', 'text'), @('Developer', 'Developer', 'Shown in the script header', 'plain')),
     @('The installer',   @('Installer', 'Installer file', 'In the Files folder', 'text'), @('InstallArgs', 'Silent switch for an .exe', 'Or properties for an .msi, such as INSTALLLEVEL=3', 'text'), @('UninstallArgs', 'Silent switch to uninstall', 'For an .exe version', 'text'), @('Transform', 'Transform (.mst)', 'In the Files folder, for an .msi', 'text')),
     @('What people see', @('CloseApps', 'Apps to close', 'Such as vlc, with commas for more', 'list'), @('WindowTitle', 'Title of the warning window', 'Shown at the top of it', 'text'), @('WarnSeconds', 'Minutes to warn the user', '0 = no warning', 'minutes'), @('MaxDefers', 'Times they can defer', '0 = no Defer button', 'number'), @('MaxMissed', 'Close anyway after this many missed warnings', '0 = never', 'number'), @('DoneSeconds', 'Seconds to show the finished message', '0 = none', 'number')),
-    @('Older versions',  @('RemoveOld', 'Remove older versions before installing', '', 'tick'), @('TrustOpenFolder', 'Run uninstallers that users can change (not safe)', '', 'tick'), @('FullMsiLog', 'Always write the full .msi log (only for testing)', '', 'tick'))
+    @('Older versions',  @('RemoveOld', 'Remove older versions before installing', '', 'tick'), @('GoBack', 'Go back to this version if a newer one is installed', '', 'tick'), @('TrustOpenFolder', 'Run uninstallers that users can change (not safe)', '', 'tick'), @('FullMsiLog', 'Always write the full .msi log (only for testing)', '', 'tick'))
 )
 $Ed = $null    # what is in the editor, while it is open
 
@@ -2492,11 +2642,12 @@ foreach ($Job in $Jobs) {
     [void]$StepMenu.Items.Add($Item)
 }
 
-function Find-EditSwitch {    # looks the silent switch up online and puts it in the box
+function Find-EditSwitch {    # says the silent switch, and opens the page to check it on
     $Exe = Join-Path (Join-Path $Folder 'Files') "$($Ed.Boxes.Installer.Text)".Trim()
     if ($Exe -notlike '*.exe' -or -not (Test-Path -LiteralPath $Exe)) { [void](Say 'This looks up the silent switch of an .exe installer in the Files folder.'); return }
-    $New = Get-OnlineSwitch $Exe $Ed.Boxes.AppName.Text $Ed.Boxes.Version.Text
-    if ($New) { $Ed.Boxes.InstallArgs.Text = $New; Show-Field 'InstallArgs' }
+    $Use = Open-SwitchPage $Exe $Ed.Boxes.AppName.Text
+    if ($Use -and -not $Ed.Boxes.InstallArgs.Text.Trim()) { $Ed.Boxes.InstallArgs.Text = $Use }    # never over what they typed
+    Show-Field 'InstallArgs'
 }
 
 function Save-Editor {    # returns true if it saved
@@ -2518,11 +2669,12 @@ function Save-Editor {    # returns true if it saved
                 }
             }
         }
-        $Try = @{ AppName = $Ed.Boxes.AppName.Text; Branch = "$($Ed.Boxes.Branch.Text)"; RemoveOld = $(if ($Ed.Boxes.RemoveOld.IsChecked) { 'Yes' } else { 'No' }) }
+        $Try = @{ AppName = $Ed.Boxes.AppName.Text; Branch = "$($Ed.Boxes.Branch.Text)"; RemoveOld = $(if ($Ed.Boxes.RemoveOld.IsChecked) { 'Yes' } else { 'No' }); GoBack = $(if ($Ed.Boxes.GoBack.IsChecked) { 'Yes' } else { 'No' }) }
+        if ($Ed.Boxes.GoBack.IsChecked -and -not $Ed.Boxes.Version.Text.Trim()) { throw 'To go back to a version, type which one in Version you are deploying.' }
         if ($Ed.Boxes.Version.Text.Trim()) { $Try.Version = $Ed.Boxes.Version.Text }
         Assert-Setting $Try
         Write-Script $Ed.Path $New
-        Update-Detection $Ed.Boxes.AppName.Text.Trim() $Ed.Boxes.Version.Text.Trim() "$($Ed.Boxes.Branch.Text)".Trim()
+        Update-Detection $Ed.Boxes.AppName.Text.Trim() $Ed.Boxes.Version.Text.Trim() "$($Ed.Boxes.Branch.Text)".Trim() ([bool]$Ed.Boxes.GoBack.IsChecked)
         $true
     }
     catch { [void](Say "Not saved. $_" 'Warning'); $false }
@@ -2685,8 +2837,8 @@ $MoreItems = @(
     @('Update to a new version...', 'Installer', { $Path = Select-Installer "Pick the new installer for $($Pack.App)"; if ($Path) { Open-Made (Show-NewPackage $Path $true) } }, ''),
     @('Make a removal package...', '', {
         $Set = @{ AppName = "$($Pack.App)"; Branch = "$($Pack.Set.Branch)"; UninstallArgs = "$($Pack.Set.UninstallArgs)"; CloseApps = ($Pack.Set.CloseApps -join ', '); Developer = Get-Developer }
-        $Fields = @('AppName', 'App to remove, as shown in Add or Remove Programs'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version'), @('CloseApps', 'Process to close, such as vlc (commas for more than one)'), @('Developer', 'Developer, for the script header (remembered for next time)')
-        if (-not (Show-Question 'Removal package' $Fields $Set 'Choose where to save')) { return }
+        $Fields = @('AppName', 'App to remove, as shown in Add or Remove Programs'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version. Only the silent part, such as /S'), @('CloseApps', 'Process to close, such as vlc (commas for more than one)'), @('Developer', 'Developer, for the script header (remembered for next time)')
+        if (-not (Show-Question 'Removal package' $Fields $Set 'Choose where to save' -Installed)) { return }
         Save-Developer $Set.Developer
         $In = Select-Folder 'Pick where to put the removal package' $Folder
         if ($In) {
@@ -2694,6 +2846,15 @@ $MoreItems = @(
             if ($Pack.Remove) { Copy-Custom $New }    # the same package made again, so keep what you changed
             Open-Made $New
         }
+    }, ''),
+    @('Remember this app', 'Installer', {
+        $Now = Read-Script (Join-Path $Folder $Pack.Script)    # as saved right now
+        $Row = New-MyApp $Pack.Installer $Now "$((Get-RecipeAnswer).Vendor)"
+        foreach ($Name in 'InstallArgs', 'UninstallArgs') { if ((Hide-Secret $Row.$Name) -ne $Row.$Name) { $Row.$Name = ''; $Left = $true } }
+        if ($Left) { [void](Say 'One of the switches looks like it holds a password or licence key, so that box is left out of what Studio remembers. You will need to type it each time.' 'Warning') }
+        elseif ((Hide-Value $Row.InstallArgs) -ne $Row.InstallArgs -and (Say "Studio will keep this switch in a plain text file:`n`n$($Row.InstallArgs)`n`nIs it free of passwords and keys?`n`nNo remembers the app without it." 'Question' 'YesNo') -ne 'Yes') { $Row.InstallArgs = '' }
+        Save-MyApp $Row
+        [void](Say "Remembered $($Row.AppName).`n`nThe next time you package $($Row.Pattern.Replace('``', ''))$(if ($Row.Product) { " from $($Row.Product)" }), Studio fills in the name, vendor, switches and apps to close.`n`nIt is kept in My apps.csv, in Studio's Template folder. Copy that file into the next version of Studio, or give it to your team.")
     }, ''),
     @('Edit MSI properties...', 'Msi', { Show-MsiEditor }, 'Transforms'),
     @('Add a transform (.mst)...', 'Msi', {
@@ -2720,7 +2881,7 @@ $MoreItems = @(
         $Fields = @('AppName', 'App name, as shown in Add or Remove Programs'), @('Version', 'Remove anything older than this version'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version'),
                   @('CloseApps', 'Wait while this is open, such as vlc (commas for more than one)'), @('NeedNew', 'Only on PCs that already have the new version (Yes or No)'),
                   @('ReportOnly', 'Report only to start with, change nothing (Yes or No)'), @('Developer', 'Developer, for the script header (remembered for next time)')
-        if (-not (Show-Question 'Remove old versions with Intune Remediations' $Fields $Set 'Make the scripts')) { return }
+        if (-not (Show-Question 'Remove old versions with Intune Remediations' $Fields $Set 'Make the scripts' -Installed)) { return }
         Save-Developer $Set.Developer
         $To = if ($Pack) { Join-Path (Get-RemediationFolder) 'Old versions' } else { $In = Select-Folder 'Pick where to put the scripts' $Folder; if (-not $In) { return }; Join-Path $In "Remediation $($Set.AppName -replace '[\\/:*?"<>|]')" }
         $Dir = New-OldRemoval $Set $To
@@ -2739,8 +2900,43 @@ $MoreItems = @(
         $To = Select-File '' 'Web page (*.html)|*.html' "$(if ($Pack) { Get-PackageName } else { 'Folder' }) check $(Get-Date -Format 'yyyy-MM-dd').html"
         if ($To) { Set-Content -LiteralPath $To $Html -Encoding UTF8; Start-Process $To }
     }, 'More tools'),
-    @('Open the package folder', 'Pack', { Start-Process explorer.exe "`"$Folder`"" }, 'More tools')
+    @('Open the package folder', 'Pack', { Start-Process explorer.exe "`"$Folder`"" }, 'More tools'),
+    @('Help', '', { Open-Help }, 'Help'),
+    @('About', '', { Show-About }, 'Help')
 )
+
+function Open-Help {    # the help page that comes with Studio. It needs no internet
+    $Page = Join-Path $PSScriptRoot 'Help.html'
+    if (Test-Path -LiteralPath $Page) { Start-Process $Page } else { [void](Say "Help.html is missing from Studio's Template folder. The same help is at https://merodeploystudio.com/guide" 'Warning') }
+}
+
+$AboutXaml = @'
+<Window %HEAD% Title="About MERO Deploy Studio" Width="430" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner">
+<Window.Resources>%RES%</Window.Resources>
+<DockPanel>
+ <Border DockPanel.Dock="Bottom" Background="{DynamicResource CARD}" BorderBrush="{DynamicResource LINE}" BorderThickness="0,1,0,0" Padding="22,14,22,14"><DockPanel>
+  <Button x:Name="Ok" DockPanel.Dock="Right" Style="{StaticResource Main}" Content="OK" MinWidth="96" IsDefault="True" IsCancel="True"/>
+  <StackPanel Orientation="Horizontal"><Button x:Name="Site" Style="{StaticResource Line}" Content="merodeploystudio.com"/><Button x:Name="Help" Style="{StaticResource Line}" Content="Help" Margin="8,0,0,0"/></StackPanel></DockPanel></Border>
+ <StackPanel Margin="26,24,26,24">
+  <StackPanel Orientation="Horizontal"><Image x:Name="Icon" Width="48" Height="48" Margin="0,0,14,0"/><StackPanel VerticalAlignment="Center"><TextBlock Text="MERO Deploy Studio" FontSize="20" FontWeight="SemiBold"/><TextBlock x:Name="Version" Foreground="{DynamicResource MUTE}"/></StackPanel></StackPanel>
+  <TextBlock Text="Builds, checks, tests and wraps apps for Microsoft Intune." TextWrapping="Wrap" Margin="0,18,0,0"/>
+  <TextBlock Text="Made by Beardy Ranks and Blessed Billionaire." TextWrapping="Wrap" Margin="0,10,0,0"/>
+  <TextBlock Text="Free software, under the MIT licence." Foreground="{DynamicResource MUTE}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+ </StackPanel>
+</DockPanel></Window>
+'@
+
+function Show-About {
+    $D    = New-Window $AboutXaml
+    $Top  = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'MERO-Deploy-Studio.ps1') -TotalCount 60) -join "`n"
+    $Date = if ($Top -match '(?m)^\s+Date:\s+(\S+)') { $Matches[1] }
+    $D.Version.Text = "Version $($About -replace '^Studio ')$(if ($Date) { ", $Date" })"
+    if (Test-Path -LiteralPath $IconFile) { try { $D.Icon.Source = [Windows.Media.Imaging.BitmapFrame]::Create([Uri]$IconFile) } catch { } }
+    $D.Site.Add_Click({ Start-Process 'https://merodeploystudio.com' })
+    $D.Help.Add_Click({ Open-Help })
+    $D.Ok.Add_Click({ $D.Window.DialogResult = $true })
+    [void](Show-Dialog $D.Window)
+}
 
 function Get-TransformNote {    # why there is no transform to make, or nothing if there is one
     if ($Pack.Installer.Extension -ne '.msi') { return 'only for an .msi' }
@@ -2874,11 +3070,18 @@ function Get-WholeXaml {    # every package in a folder, the ones to fix first
 }
 
 function Get-WelcomeXaml {
-    $Free = foreach ($One in $MoreItems | Where-Object { -not $_[1] }) { "<Button Style='{DynamicResource Link}' Uid='more:$([array]::IndexOf($MoreItems, $One))' Content='$(X $One[0].TrimEnd('.'))' FontWeight='SemiBold' Foreground='{DynamicResource TEXT}' Margin='0,11,0,0'/>" }
+    $About = @{ 'Make a removal package' = 'E74D', 'Takes an app off PCs. Nothing is installed.'; 'Make old version remediation' = 'E90F', 'Intune scripts that find and clear old versions.'; 'Check a folder of packages' = 'E8FD', 'Checks them all and lists what to fix first.'; 'Help' = 'E897', 'Switches, exit codes and common problems.' }
+    $Num  = 0
+    $Free = foreach ($One in $MoreItems | Where-Object { -not $_[1] -and $_[0] -ne 'About' }) {    # the whole row is the button
+        $Name = $One[0].TrimEnd('.')
+        "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,$([int]($Num -gt 0)),0,0' Padding='4'><Button Style='{DynamicResource Pick}' Uid='more:$([array]::IndexOf($MoreItems, $One))' AutomationProperties.Name='$(X $Name)'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='28'/><ColumnDefinition/></Grid.ColumnDefinitions>" +
+        "<TextBlock FontFamily='Segoe MDL2 Assets' Text='&#x$($About[$Name][0]);' FontSize='14' Foreground='{DynamicResource MUTE}' VerticalAlignment='Top' Margin='0,3,0,0'/><StackPanel Grid.Column='1'><TextBlock Text='$(X $Name)' FontWeight='SemiBold' TextWrapping='Wrap'/><TextBlock Text='$(X $About[$Name][1])' FontSize='12' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,1,0,0'/></StackPanel></Grid></Button></Border>"
+        $Num++
+    }
     Get-PairXaml ((Get-HeadXaml 'Start with an installer' 'Studio takes it through the five steps above, from installer to Intune.') + (Get-CardXaml @(
         (Get-RowXaml 'E710' 'Make a new package' 'Pick an .exe or .msi. Studio makes the folders, script, detection and settings for you, all named to one standard.' (Get-ButtonXaml 'new' 'New package' '' 'Main') -First),
         (Get-RowXaml 'E8B7' 'Open a package' 'One you already have, or a folder that holds several. Studio checks it.' (Get-ButtonXaml 'open' 'Open package' '' 'Line'))))) `
-        "<TextBlock Text='No package needed' FontSize='15' FontWeight='SemiBold' Margin='0,7,0,0'/>$($Free -join '')"
+        "<TextBlock Text='No package needed' FontSize='15' FontWeight='SemiBold' Margin='0,11,0,2'/><TextBlock Text='Jobs you can do on their own.' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,3,0,0'/>$(Get-CardXaml $Free)"
 }
 
 function Set-Foot($Buttons, [switch]$Quiet) {    # the buttons at the bottom: what it does, words, icon, and whether it can be pressed. The last one is the main one, unless the page has its own
@@ -2929,6 +3132,9 @@ function Show-View {    # draws what Studio knows now. It checks nothing
     $UI.SubTest.Text   = 'In a throwaway Windows'
     $UI.SubWrap.Text   = if (-not $Wrapped) { 'Makes the .intunewin file' } elseif ($Wrapped.Old) { 'Changed since you wrapped it' } else { "Made $($Wrapped.When)" }
     $UI.SubIntune.Text = if ($Mode -eq 'Pack' -and $Intune.Count) { "$($Intune.Count) settings to copy" } else { 'The settings to copy' }
+    $Far = if ($Mode -ne 'Pack' -or -not $Pack -or $N.FAIL) { 0.0 } elseif ($Wrapped -and -not $Wrapped.Old) { 0.75 } else { 0.25 }    # how far along the line is orange: to Check, or to Wrap
+    if ($UI.Done.RenderTransform -isnot [Windows.Media.ScaleTransform]) { $UI.Done.RenderTransform = New-Object Windows.Media.ScaleTransform 0, 1 }
+    if ($UI.Done.RenderTransform.ScaleX -ne $Far) { Move-Part $UI.Done.RenderTransform ([Windows.Media.ScaleTransform]::ScaleXProperty) $UI.Done.RenderTransform.ScaleX $Far 320 }
     foreach ($One in $Stops) {
         $Name = $One[0]
         $On   = $Mode -eq 'Pack' -and $Stop -eq $Name
@@ -2946,6 +3152,21 @@ function Show-View {    # draws what Studio knows now. It checks nothing
             $Node.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, $(if ($On) { 'ON' } else { 'RAIL' }))
             $UI["Glyph$Name"].Foreground = [Windows.Media.Brushes]::White
         }
+        $Mark = "$Folder $Tone"
+        if ($Tone -and $Marks[$Name] -ne $Mark) {    # a new result: the circle grows into place, and a tick is drawn from left to right
+            $Size = New-Object Windows.Media.ScaleTransform 1, 1
+            $Node.RenderTransformOrigin = New-Object Windows.Point 0.5, 0.5
+            $Node.RenderTransform = $Size
+            Move-Part $Size ([Windows.Media.ScaleTransform]::ScaleXProperty) 0.7 1.0 240
+            Move-Part $Size ([Windows.Media.ScaleTransform]::ScaleYProperty) 0.7 1.0 240
+            $UI["Glyph$Name"].Clip = $null
+            if ($Tone[0] -eq 'E73E') {
+                $UI["Glyph$Name"].Clip = New-Object Windows.Media.RectangleGeometry
+                Move-Part $UI["Glyph$Name"].Clip ([Windows.Media.RectangleGeometry]::RectProperty) ([Windows.Rect]::new(-4, -4, 0, 40)) ([Windows.Rect]::new(-4, -4, 40, 40)) 450
+            }
+        }
+        if (-not $Tone) { $UI["Glyph$Name"].Clip = $null }
+        $Marks[$Name] = if ($Tone) { $Mark }
         $Button = $UI["Stop$Name"]
         $Button.Tag = if ($On) { 'on' } else { '' }
         $Button.IsEnabled = $Mode -eq 'Pack' -and ([bool]$Pack -or $Name -eq 'Check')
@@ -2961,6 +3182,9 @@ function Show-View {    # draws what Studio knows now. It checks nothing
         $UI.Body.Content = ConvertTo-Panel $(switch ($(if ($Mode -eq 'Pack') { $Stop } else { $Mode })) { 'Welcome' { Get-WelcomeXaml } 'Whole' { Get-WholeXaml } 'Check' { Get-CheckXaml $N } 'Test' { -join (Get-TestXaml) } 'Wrap' { Get-WrapXaml } 'Intune' { Get-IntuneXaml } }) '36,24,26,26'
         $UI.Body.ScrollToTop()
     }
+    $Page = "$Mode $Stop $Folder"
+    if ($Page -ne $LastPage) { Move-Part $(if ($Edit) { $UI.Editor } else { $UI.Body }) ([Windows.UIElement]::OpacityProperty) 0.2 1.0 170 }
+    $script:LastPage = $Page
 
     # The bottom line
     $Ready = $Pack -and -not $Fails    # no wrapping while there is something to fix
@@ -3036,6 +3260,8 @@ function Set-Look($Name) {    # light or dark, and remember it
 # ---- The main window ----
 $About = "Studio $(if ((Get-Content -LiteralPath $PSCommandPath -TotalCount 60) -join "`n" -match '(?m)^\s+Version:\s+([\d.]+)') { $Matches[1] })"
 $Stop  = 'Check'    # the stop that is open: Edit, Check, Test, Wrap or Intune
+$Marks = @{}        # the result each stop last showed, so only a new one moves
+$LastPage = ''      # the page that was last drawn, so only a new one fades in
 $Hint  = ''         # what the bottom line goes back to after a job
 $Wrapped = $null
 $UI    = New-Window $MainXaml
@@ -3046,7 +3272,7 @@ Set-Theme
 $UI.Window.Dispatcher.Add_UnhandledException({ $_.Handled = $true; try { [void](Say "$($_.Exception.Message)" 'Warning') } catch { } })    # or one slip would close the window
 
 $MoreMenu = New-Object Windows.Controls.ContextMenu
-foreach ($Place in '', 'Transforms', 'Remediations', 'More tools') {
+foreach ($Place in '', 'Transforms', 'Remediations', 'More tools', 'Help') {
     foreach ($One in $MoreItems | Where-Object { $_[3] -eq $Place }) {
         $Item = New-Object Windows.Controls.MenuItem
         $Item.Header = $One[0]
@@ -3054,7 +3280,7 @@ foreach ($Place in '', 'Transforms', 'Remediations', 'More tools') {
         $Item.Add_Click({ Start-More $this.Tag })
         [void]$MoreMenu.Items.Add($Item)
     }
-    if ($Place -ne 'More tools') { $Cut = New-Object Windows.Controls.Separator; $Cut.Style = $UI.Window.FindResource('Cut'); [void]$MoreMenu.Items.Add($Cut) }
+    if ($Place -ne 'Help') { $Cut = New-Object Windows.Controls.Separator; $Cut.Style = $UI.Window.FindResource('Cut'); [void]$MoreMenu.Items.Add($Cut) }
 }
 $MoreMenu.Add_Opened({
     foreach ($Item in $this.Items | Where-Object { $_.Tag }) {
@@ -3068,6 +3294,7 @@ foreach ($Item in @($MoreMenu.Items) + @($StepMenu.Items) | Where-Object { $_.Ta
 function Show-Menu($Menu, $Button, $Place) { $Menu.PlacementTarget = $Button; $Menu.Placement = $Place; $Menu.IsOpen = $true }
 
 function Start-More($Item) {    # one of the tools under More
+    if ($UI.Root.IsHitTestVisible -and $Item[3] -eq 'Help') { & $Item[2]; return }    # changes nothing, so there is nothing to save first
     if (-not $UI.Root.IsHitTestVisible -or -not (Test-Need $Item[1]) -or -not (Close-Editor)) { return }
     Busy 'Working...' $Item[2]
 }
@@ -3129,7 +3356,7 @@ function Invoke-Press($Do, $Button) {    # every button in the page and along th
         }
         '^step$'        { Show-Menu $StepMenu $Button 'Top'; break }
         '^props$'       { Start-More @($MoreItems | Where-Object { $_[0] -eq 'Edit MSI properties...' })[0]; break }
-        '^seek$'        { Busy 'Looking it up...' { Find-EditSwitch }; break }
+        '^seek$'        { Find-EditSwitch; break }
         '^raw$'         { if (Close-Editor) { Open-RawScript (Get-RawScript); $script:Stop = 'Check'; Show-View; $script:Hint = $UI.Status.Text = 'When you have saved the raw script, press Check again' }; break }
         '^save$'        { if (Save-Editor) { $script:Previous = @(Get-Problem); $script:Stop = 'Check'; Busy 'Checking...' { Update-Window } }; break }
     }
@@ -3149,6 +3376,7 @@ $UI.Theme.Add_Click({ Set-Look $(if ($Look -eq 'dark') { 'light' } else { 'dark'
 $UI.Window.Add_KeyDown({
     if (-not $UI.Root.IsHitTestVisible) { return }
     if ($_.Key -eq 'F5') { $_.Handled = $true; Start-Check }
+    elseif ($_.Key -eq 'F1') { $_.Handled = $true; Open-Help }
     elseif ($_.Key -eq 'S' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control' -and $Stop -eq 'Edit' -and $Ed) { $_.Handled = $true; Invoke-Press 'save' }
 })
 $UI.Window.Add_Closing({ if (-not $UI.Root.IsHitTestVisible -or -not (Close-Editor)) { $_.Cancel = $true } })    # not in the middle of a job, and ask before losing what was typed

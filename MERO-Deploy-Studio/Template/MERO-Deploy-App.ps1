@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           TODAY
-    Version:        4.3
+    Version:        4.5
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install', [switch]$Silent)
@@ -31,6 +31,7 @@ $UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
 $Transform     = ''                    # .mst file in the Files folder to apply to an .msi ('' = none)
 $CloseApps     = 'app'                 # process names to close, e.g. 'vlc','other'
 $RemoveOld     = $false                # $true = remove every installed version before installing
+$GoBack        = $false                # $true = put exactly this version on, and take a newer one off first. Not for apps that update themselves
 $TrustOpenFolder = $false              # $true = run an app's uninstaller as System even if ordinary users can change it, or it runs a script
 $RemoveOnly    = $false                # $true = this package only takes the app off
 $WarnSeconds   = 900                   # warning shown before closing, 900 = 15 minutes (0 = no warning)
@@ -149,6 +150,7 @@ function Get-Ver($Text) {              # the first version number in some text, 
 function Test-AppName($One, $Name, $Branch) {    # is this Add or Remove Programs entry the app? Only a version, (x64) and the like may follow the name. If in doubt, it is not
     $Name = "$Name".Trim(' -')
     $Full = "$($One.DisplayName)"
+    foreach ($Odd in @('^Anaconda[^(]*$', '\(Python [\d.]+ ((?:64|32)-bit)\)$', '($1)'), @('^QGIS$', " '[^']{1,40}'$", ''), @('^MySQL Workbench$', ' CE$', ''), @('^MongoDB$', ' 2008R2Plus SSL', '')) { if ($Name -match $Odd[0]) { $Full = $Full -replace $Odd[1], $Odd[2] } }    # these put more words in their names: Anaconda3 2022.10 (Python 3.9.13 64-bit), QGIS 3.44.4 'Solothurn', MySQL Workbench 8.0 CE, MongoDB 8.0.11 2008R2Plus SSL (64 bit)
     if (-not $Name -or $Full.Length -gt 300) { return $false }    # a very long name could keep this busy for ever
     $Word = '(?>(?:x64|x86|amd64|arm64|64-bit|32-bit)\s+edition|v?\d[\w.+-]*|version|release|build|update|bit|x64|x86|amd64|arm64|win32|win64|user|system|[a-z]{2}-[a-z]{2})(?![\w])'
     if ($Full -notmatch "^$([regex]::Escape($Name))(?>\s*\([\s,_-]*$Word(?>[\s,_-]+$Word)*\s*\)|[\s,_-]+$Word)*[\s,_-]*$") { return $false }
@@ -161,6 +163,17 @@ function Test-AppName($One, $Name, $Branch) {    # is this Add or Remove Program
     if (-not $Arch) { return $true }
     $Is = if ($Full -match 'arm64') { 'arm64' } elseif ($Full -match 'x64|amd64|win64|x86_64|64[\s-]?bit') { 'x64' } elseif ($Full -match 'x86|win32|32[\s-]?bit' -or "$($One.PSPath)" -like '*WOW6432Node*') { 'x86' }
     $Is -eq $Arch                      # it has to say so. No label means it is left alone
+}
+
+function Get-OneUser {                 # copies that one user, or System, has just for themselves
+    Get-ItemProperty 'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { Test-AppName $_ $AppName $Branch }
+}
+
+function Get-Near {                    # programs that start with the same name but do not match, to say so in the log
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { "$($_.DisplayName)" -match "^$([regex]::Escape("$AppName".Trim()))(?!\w)" -and -not (Test-AppName $_ $AppName) }
 }
 
 function Get-App {
@@ -204,8 +217,8 @@ function Test-Open($Path, [string]$Arguments, [switch]$Above, $Also) {    # true
     $false
 }
 
-function Remove-App($UpTo, [switch]$Check) {           # $UpTo = only this version and older. Newer ones, and any that do not say, are left alone
-    function Get-Target { Get-App | Where-Object { -not $UpTo -or ("$($_.DisplayVersion)" -match '\d' -and (Get-Ver $_.DisplayVersion) -gt (Get-Ver '') -and (Get-Ver $_.DisplayVersion) -le $UpTo) } }
+function Remove-App($UpTo, [switch]$Check, [switch]$Newer) {           # $UpTo = only this version and older. Newer ones, and any that do not say, are left alone. -Newer = only the ones newer than it
+    function Get-Target { Get-App | Where-Object { -not $UpTo -or ("$($_.DisplayVersion)" -match '\d' -and (Get-Ver $_.DisplayVersion) -gt (Get-Ver '') -and $(if ($Newer) { (Get-Ver $_.DisplayVersion) -gt $UpTo } else { (Get-Ver $_.DisplayVersion) -le $UpTo })) } }
     $Found = @(Get-Target)
     if ($Found -and -not $Check) { Write-Host "Removing: $(($Found | ForEach-Object { "$($_.DisplayName) [$($_.DisplayVersion)]" }) -join ', ')" }
     foreach ($App in $Found) {
@@ -413,6 +426,15 @@ function Get-Message {
 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+[Windows.Forms.Application]::EnableVisualStyles()
+function Set-Button($One, $Back, $Fore, $Edge) {    # flat, so every edge is drawn whatever the screen scaling
+    $One.FlatStyle = 'Flat'
+    $One.Font      = New-Object Drawing.Font('Segoe UI', 10)
+    $One.BackColor = [Drawing.ColorTranslator]::FromHtml($Back)
+    $One.ForeColor = [Drawing.ColorTranslator]::FromHtml($Fore)
+    $One.FlatAppearance.BorderSize  = 1
+    $One.FlatAppearance.BorderColor = [Drawing.ColorTranslator]::FromHtml($Edge)
+}
 
 $Form = New-Object Windows.Forms.Form
 $Form.Text = $Title
@@ -442,7 +464,8 @@ $Form.Controls.Add($Label)
 
 $Button = New-Object Windows.Forms.Button
 $Button.Text = if ($Done) { 'OK' } else { 'Continue now' }
-$Button.SetBounds(150, ($Top + 130), 140, 34)
+$Button.SetBounds(150, ($Top + 128), 140, 38)
+Set-Button $Button '#0B0F17' '#FFFFFF' '#0B0F17'
 $Button.Add_Click({ if (-not $Done) { Set-Content $Marker 'C' }; $Form.Close() })
 $Form.Controls.Add($Button)
 
@@ -450,7 +473,8 @@ if ($DefersLeft -gt 0) {
     $Button.Left = 70
     $Defer = New-Object Windows.Forms.Button
     $Defer.Text = "Defer ($DefersLeft left)"
-    $Defer.SetBounds(230, ($Top + 130), 140, 34)
+    $Defer.SetBounds(230, ($Top + 128), 140, 38)
+    Set-Button $Defer '#FFFFFF' '#0B0F17' '#8B94A3'
     $Defer.Add_Click({ Set-Content $Marker 1; $Form.Close() })
     $Form.Controls.Add($Defer)
 }
@@ -517,7 +541,9 @@ if ($Mode -eq 'Install' -and $Version) {
     $Installed = if ($All) { Get-Ver $All[-1].DisplayVersion }
     $Older     = $All -and (Get-Ver $All[0].DisplayVersion) -lt $Want
     $Leftover  = $RemoveOld -and $Installed -eq $Want -and $Older    # an old one is still listed beside this exact version, so clear both and install again
-    if ($All -and $Installed -ge $Want -and -not $Leftover) { Write-Host "$AppName $($All[-1].DisplayVersion) is already installed - nothing to do$(if ($Older) { ". An older one is still listed too: $($All[0].DisplayVersion)" })"; Finish 0 }
+    $Back      = $GoBack -and $All -and $Installed -gt $Want
+    if ($Back) { Write-Host "Going back to $Version. $($All[-1].DisplayVersion) is installed now" }
+    if ($All -and $Installed -ge $Want -and -not $Leftover -and -not $Back) { Write-Host "$AppName $($All[-1].DisplayVersion) is already installed - nothing to do$(if ($Older) { ". An older one is still listed too: $($All[0].DisplayVersion)" })"; Finish 0 }
 }
 
 # Make sure the new one is here before anything is closed or removed
@@ -533,7 +559,10 @@ if ($Mode -eq 'Install') {
 }
 
 # Make sure every old version can be removed safely before anything is closed. This stops here if not
-if ($Mode -eq 'Uninstall') { Remove-App -Check } elseif ($RemoveOld -and $Version) { Remove-App (Get-Ver $Version) -Check }
+if ($Mode -eq 'Uninstall') { Remove-App -Check } else {
+    if ($GoBack -and $Version)    { Remove-App (Get-Ver $Version) -Newer -Check }
+    if ($RemoveOld -and $Version) { Remove-App (Get-Ver $Version) -Check }
+}
 
 # Warn the user, let them defer, then close the app
 $WasOpen  = $false
@@ -574,6 +603,7 @@ if (Get-Open) {
 if ($Mode -eq 'Install') {
     Remove-Item "$ActiveSetup-Remove-*" -Recurse -Force -ErrorAction SilentlyContinue    # an earlier uninstall must not clear up after this install
     . $BeforeInstall
+    if ($GoBack -and $Version) { Remove-App (Get-Ver $Version) -Newer }
     if ($RemoveOld -and $Version) { Remove-App (Get-Ver $Version) }
     elseif ($RemoveOld) { Write-Host 'Version is blank, so it is not known which ones are old. None were removed first' }
 
@@ -592,13 +622,19 @@ if ($Mode -eq 'Install') {
     $Restart = $LastCode -in 1641, 3010    # this installer needs a restart, not one that ran before it
     while ($true) {
         $Now = @(Get-App)
-        $Good = @($Now | Where-Object { -not $Version -or (Get-Ver $_.DisplayVersion) -ge (Get-Ver $Version) })
+        $Good = @($Now | Where-Object { -not $Version -or $(if ($GoBack) { (Get-Ver $_.DisplayVersion) -eq (Get-Ver $Version) } else { (Get-Ver $_.DisplayVersion) -ge (Get-Ver $Version) }) })
         if ($Good -or $Restart -or $Waited -ge 60) { break }
         Start-Sleep 5; $Waited += 5
     }
     if (-not $Good -and $Restart) { Write-Host "Not confirmed yet. $AppName $Version should be listed once the PC has restarted" }
-    elseif (-not $Now)  { Write-Host "$AppName not found after install. AppName must be the name shown in Add or Remove Programs"; Finish 1 }
-    elseif (-not $Good) { Write-Host "Only this is installed, not $Version or newer: $(($Now | ForEach-Object { "$($_.DisplayName) [$(if ($_.DisplayVersion) { $_.DisplayVersion } else { 'no version given' })]" }) -join ', ')"; Finish 1 }
+    elseif (-not $Now)  {
+        Write-Host "$AppName not found after install. AppName must be the name shown in Add or Remove Programs"
+        if (Get-OneUser) { Write-Host 'It is on this PC for one user only, not for everyone. Add the all users switch of this installer to InstallArgs, such as /ALLUSERS or /InstallationType=AllUsers, and remove that copy before you try again' }
+        $Near = @(Get-Near)
+        if ($Near) { Write-Host "Add or Remove Programs has a name like it: $(($Near.DisplayName | Select-Object -First 3) -join ', '). If that is the app, use that name" }
+        Finish 1
+    }
+    elseif (-not $Good) { Write-Host "Only this is installed, not $Version$(if (-not $GoBack) { ' or newer' }): $(($Now | ForEach-Object { "$($_.DisplayName) [$(if ($_.DisplayVersion) { $_.DisplayVersion } else { 'no version given' })]" }) -join ', ')"; Finish 1 }
     . $AfterInstall
 }
 
@@ -613,9 +649,7 @@ if ($Mode -eq 'Uninstall') {
 Remove-Item $DeferKey -ErrorAction SilentlyContinue    # done - reset the defer count
 
 # Installs made by one user, for themselves, cannot be removed from here - say so in the log
-Get-ItemProperty 'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-    Where-Object { Test-AppName $_ $AppName $Branch } |
-    ForEach-Object { $Line = "$($_.DisplayName) $($_.DisplayVersion) in $($_.InstallLocation)" -replace '[\p{C}\u2028\u2029]', ' '; Write-Host "WARNING: per-user install still here: $($Line.Substring(0, [Math]::Min($Line.Length, 300)))" }    # a user wrote this text, so keep it to one line
+Get-OneUser | ForEach-Object { $Line = "$($_.DisplayName) $($_.DisplayVersion) in $($_.InstallLocation)" -replace '[\p{C}\u2028\u2029]', ' '; Write-Host "WARNING: per-user install still here: $($Line.Substring(0, [Math]::Min($Line.Length, 300)))" }    # a user wrote this text, so keep it to one line
 
 # Tell the user it has finished, if their app was closed
 if ($WasOpen -and $DoneSeconds -gt 0) {
