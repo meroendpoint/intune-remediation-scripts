@@ -35,8 +35,8 @@
 .NOTES
     Company:        MERO Corporation
     Author:         MERO Endpoint
-    Date:           26/12/2026
-    Version:        6.9
+    Date:           27/12/2026
+    Version:        7.4
 #>
 
 param([string]$Folder, [string]$Report)
@@ -463,8 +463,14 @@ function Test-Script($File) {
     if ($Remove) { Add PASS 'Removes every version' }
     elseif (-not $S.Version) { Add WARN '$Version is blank, so the app is reinstalled every time, even when it is up to date' $(if ($Inst) { "The installer says it is $Trim. Set `$Version to '$Trim'." } else { 'Set it to the version you are deploying.' }) }
     elseif (-not (Test-Version $S.Version)) { Add FAIL "`$Version '$($S.Version)' is not a plain version number" "It needs quotes, two to four numbers and nothing else, like '3.0' or '3.0.24'." }
+    elseif ($I.Extension -eq '.exe' -and (Test-Squashed $S.Version $Ver)) { Add FAIL "`$Version is $($S.Version) but this is version $Trim with dots left out, so a good install would be reported as failed" "Set `$Version to '$Trim', which is how Add or Remove Programs should show it." }
     elseif ($Inst -and -not ("$Inst.".StartsWith("$Want.") -or "$Want.".StartsWith("$Inst."))) { Add WARN "`$Version is $($S.Version) but the installer says it is $Trim" 'Check you have the right installer, then make them match.' }
     else                 { Add PASS "`$Version is $($S.Version)" }
+    if ($S.Version -and -not $Remove -and $I.Extension -eq '.exe') {
+        $Named = Get-Ver $Info.Named
+        if ($Info.Squashed) { Add INFO "The installer calls itself $($Info.Squashed), but its file name says $($Info.Named). Studio uses the file name. Test in Sandbox shows which one Windows lists" }
+        elseif ($Named -and $Inst -and -not ("$Inst.".StartsWith("$Named.") -or "$Named.".StartsWith("$Inst."))) { Add INFO "The file name says $($Info.Named) but the installer says it is $Trim. Test in Sandbox shows which one Windows lists" }
+    }
 
     if ($Here -and $Want) {
         $Top = $Here | Sort-Object { Get-Ver $_.DisplayVersion } | Select-Object -Last 1
@@ -654,17 +660,19 @@ function Get-WrapTool {    # Microsoft's tool, downloaded once and kept beside S
 function Test-Standard { (Split-Path $Folder -Leaf) -eq 'Package' -and (Test-Path -LiteralPath (Join-Path (Split-Path $Folder) 'Source')) }    # made with New package
 function Get-PackageName { if (Test-Standard) { Split-Path (Split-Path $Folder) -Leaf } else { $Pack.Name } }
 
+function Get-OutputFolder { if (Test-Standard) { Join-Path (Split-Path $Folder) 'Output' } else { Join-Path (Split-Path $Folder) "Output\$(Get-PackageName)" } }
+
 function New-IntunePackage {    # returns the finished .intunewin
     $Tool = Get-WrapTool
     $Temp = New-TempFolder
     $Name = Get-PackageName
-    $Out  = if (Test-Standard) { Join-Path (Split-Path $Folder) 'Output' } else { Join-Path (Split-Path $Folder) "Output\$Name" }
+    $Out  = Get-OutputFolder
     try {
         Copy-Package (Join-Path $Temp 'Package')
         New-Item $Out, (Join-Path $Temp 'Out') -ItemType Directory -Force | Out-Null
         $Run = Start-Process $Tool "-c `"$Temp\Package`" -s `"$($Pack.Script)`" -o `"$Temp\Out`" -q" -PassThru -WindowStyle Hidden
         $null = $Run.Handle    # or the exit code cannot be read
-        while (-not $Run.HasExited) { Start-Sleep -Milliseconds 100; if ($Form) { [Windows.Forms.Application]::DoEvents() } }
+        while (-not $Run.HasExited) { Start-Sleep -Milliseconds 100; if ($UI) { Wait-Window } }
         $Made = Get-ChildItem (Join-Path $Temp 'Out') -Filter *.intunewin | Select-Object -First 1
         if ($Run.ExitCode) { throw "Microsoft's tool stopped with exit code $($Run.ExitCode), so nothing was saved." }
         if (-not $Made -or -not $Made.Length) { throw 'Microsoft''s tool finished without making a file.' }
@@ -741,6 +749,11 @@ function New-SandboxTest($Old, $OldArgs, $Online) {    # returns the .wsb file t
     $File
 }
 
+function Test-Squashed($Short, $Long) {    # is the first the second with dots left out? Notepad++ 8.9.6.4 calls itself 8.964 inside its installer
+    $One, $Two = ($Short, $Long) | ForEach-Object { "$_" -replace '(\.0+)+$' }
+    $One -and $Two -and ($One -split '\.').Count -lt ($Two -split '\.').Count -and ($One -replace '\.') -eq ($Two -replace '\.')
+}
+
 function Get-InstallerInfo($File) {    # name, vendor, version and process, from the best place that knows
     $Info = @{ Sure = $true }
     if ($File.Extension -eq '.msi') { $Info.Name = Get-MsiValue $File.FullName 'ProductName'; $Info.Version = Get-MsiValue $File.FullName 'ProductVersion'; $Info.Vendor = Get-MsiValue $File.FullName 'Manufacturer' }
@@ -774,7 +787,11 @@ function Get-InstallerInfo($File) {    # name, vendor, version and process, from
 
     $Info.Name = ("$($Info.Name)".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$').TrimEnd(' -')
     $Info.Version = if (Get-VerText $Info.Version) { (Get-VerText $Info.Version) -replace '^(\d+\.\d+.*?)(\.0+)+$', '$1' }    # 26.01.00.0 is 26.01
-    $Info.Vendor  = "$($Info.Vendor)" -replace ',?\s+(Inc|Ltd|Limited|LLC|Corp|Corporation|GmbH|AG|SA|BV|Foundation)\b.*$'
+    if ($File.Extension -ne '.msi') {    # Windows lists the version with all its dots, so that is the one to look for
+        $Info.Named = Get-VerText $File.BaseName
+        if (Test-Squashed $Info.Version $Info.Named) { $Info.Squashed = $Info.Version; $Info.Version = $Info.Named }
+    }
+    $Info.Vendor  = "$($Info.Vendor)" -replace '\s*\S+@\S+' -replace ',?\s+(Inc|Ltd|Limited|LLC|Corp|Corporation|GmbH|AG|SA|BV|Foundation)\b.*$'
     $Info
 }
 
@@ -817,7 +834,7 @@ function Assert-Setting($Set) {    # stops before anything is made with a versio
     foreach ($Key in $Set.Keys) { if ("$($Set[$Key])" -match '[\x00-\x1F]') { throw "$Key has a line break or another hidden character in it. Type it again by hand." } }
     if ($Set.ContainsKey('Version') -and -not (Test-Version "$($Set.Version)".Trim())) { throw "'$($Set.Version)' is not a version number. It needs two to four numbers and nothing else, like 3.0 or 3.0.24." }
     if (-not (Test-Branch "$($Set.Branch)".Trim())) { throw "'$($Set.Branch)' is not a release line. Use the start of the version, such as 8.0 or 8.0 x64, or leave it blank." }
-    if ("$($Set.RemoveOld)" -like 'y*' -and -not "$($Set.Branch)".Trim() -and (Get-Branch "$($Set.AppName)" '1.0' 'x64')) { throw "$($Set.AppName) can have several versions side by side, and this would remove every older one. Set the release line, such as 8.0 x64, or set Remove older versions to No." }
+    if ("$($Set.RemoveOld)" -like 'y*' -and -not "$($Set.Branch)".Trim() -and (Get-Branch "$($Set.AppName)" '1.0' 'x64')) { throw "$($Set.AppName) can have several versions side by side, and this would remove every older one. Set the release line, such as 8.0 x64, or turn off Remove older versions." }
 }
 
 function Plain($Text) { "$Text" -replace '[<>]' -replace '\s+', ' ' }    # safe to put in a comment
@@ -1517,10 +1534,11 @@ function New-Step($Job, $Ans, $File) {    # returns the lines for a common job
 function Get-IntuneText { ($Intune | ForEach-Object { "$($_.Name): $($_.Value)" }) -join "`r`n" }
 
 function Set-PackageFolder($Path) {    # pick either the package folder or the standard folder above it
-    $script:Whole = $null
+    $Path  = (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName.TrimEnd('\')
     $Inner = Join-Path $Path 'Package'
-    if (Test-Path -Path (Join-Path $Inner 'MERO-Deploy-*.ps1')) { $Path = $Inner }
-    $script:Folder = (Get-Item -LiteralPath $Path).FullName.TrimEnd('\')
+    if (Get-ChildItem -LiteralPath $Inner -Filter 'MERO-Deploy-*.ps1' -ErrorAction SilentlyContinue) { $Path = $Inner }
+    $script:Whole  = $null
+    $script:Folder = $Path
 }
 
 function Find-Package($Path) {    # every package folder at or below a folder
@@ -1726,15 +1744,17 @@ if ($Report) {    # no window
 }
 
 # ---- Window ----
-Add-Type -AssemblyName System.Windows.Forms
-[Windows.Forms.Application]::EnableVisualStyles()
-$Navy   = [Drawing.ColorTranslator]::FromHtml('#0B0F17')
-$Orange = [Drawing.ColorTranslator]::FromHtml('#FF5A1F')
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
+Add-Type -AssemblyName System.Windows.Forms    # only for the folder picker, which WPF does not have
 
 $IconFile = Join-Path $PSScriptRoot 'Studio.ico'
+$LookFile = Join-Path $PSScriptRoot 'Studio.json'    # remembers light or dark
 
 try {    # its own name on the taskbar, so Windows shows the MERO logo and not the PowerShell one
-    Add-Type -Namespace Mero -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern int SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string id);'
+    Add-Type -Namespace Mero -Name Shell -MemberDefinition @'
+[DllImport("shell32.dll")] public static extern int SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string id);
+[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+'@
     [void][Mero.Shell]::SetCurrentProcessExplicitAppUserModelID('MERO.DeployStudio')
 } catch { }
 
@@ -1759,170 +1779,365 @@ try {    # a .cmd cannot have its own icon, so swap it for a shortcut with the l
     if ($Target -ne $First -and (Test-Path -LiteralPath $File) -and (Test-Path -LiteralPath $First)) { Remove-Item -LiteralPath $First -ErrorAction Stop }
 } catch { }
 
-$Form = New-Object Windows.Forms.Form
-$Form.Text = 'MERO Deploy Studio'
-if (Test-Path -LiteralPath $IconFile) { $Form.Icon = New-Object Drawing.Icon $IconFile }
-$Form.StartPosition = 'CenterScreen'
-$Form.ClientSize = New-Object Drawing.Size(1070, 760)
-$Form.MinimumSize = New-Object Drawing.Size(1070, 520)
-$Form.BackColor = $Navy
-
-$Web = New-Object Windows.Forms.WebBrowser    # shows the results page
-$Web.Dock = 'Fill'
-$Web.IsWebBrowserContextMenuEnabled = $false
-$Web.AllowWebBrowserDrop = $false
-$Web.ScriptErrorsSuppressed = $true
-$Web.Add_Navigating({    # a package clicked in the folder check
-    if ($_.Url.Scheme -ne 'mero') { return }
-    $_.Cancel = $true
-    $script:Next = [int]$_.Url.AbsolutePath
-    [void]$Form.BeginInvoke([Action]{ Set-PackageFolder $Found[$Next].Folder; Update-Window })
-})
-$Form.Controls.Add($Web)
-
-$Bar = New-Object Windows.Forms.FlowLayoutPanel    # buttons along the bottom, filled from the right
-$Bar.Dock = 'Bottom'
-$Bar.Height = 60
-$Bar.FlowDirection = 'RightToLeft'
-$Bar.Padding = New-Object Windows.Forms.Padding(14, 13, 14, 0)
-$Form.Controls.Add($Bar)
-
-function New-Button($Text, $Click, $Main) {
-    $B = New-Object Windows.Forms.Button
-    $B.Text = $Text
-    $B.Size = New-Object Drawing.Size(118, 34)
-    $B.Margin = New-Object Windows.Forms.Padding(8, 0, 0, 0)
-    $B.FlatStyle = 'Flat'
-    $B.Font = New-Object Drawing.Font('Segoe UI', 8.5, [Drawing.FontStyle]::Bold)
-    $B.Cursor = [Windows.Forms.Cursors]::Hand
-    if ($Main) { $B.BackColor = $Orange; $B.ForeColor = $Navy; $B.FlatAppearance.BorderSize = 0 }
-    else       { $B.BackColor = $Navy; $B.ForeColor = [Drawing.Color]::White; $B.FlatAppearance.BorderColor = [Drawing.ColorTranslator]::FromHtml('#3B4250') }
-    $B.Add_Click($Click)
-    $B.Add_Paint({    # Windows draws a greyed-out button too dark to read on navy, so draw its words here
-        if ($this.Enabled) { return }
-        $Area = New-Object Drawing.Rectangle 2, 2, ($this.Width - 4), ($this.Height - 4)
-        $_.Graphics.FillRectangle((New-Object Drawing.SolidBrush $this.BackColor), $Area)
-        [Windows.Forms.TextRenderer]::DrawText($_.Graphics, $this.Text, $this.Font, $this.ClientRectangle, $(if ($this.BackColor -eq $Orange) { $Navy } else { [Drawing.Color]::FromArgb(139, 147, 161) }), 'HorizontalCenter, VerticalCenter')
-    })
-    $Bar.Controls.Add($B)
-    $B
+# ---- Colours: the same names in light and dark, so one layout serves both ----
+$Looks = @{
+    light = @{ BG = '#FAFAF8'; CARD = '#FFFFFF'; LINE = '#E4E2DC'; BAR = '#C8CED8'; TEXT = '#0B0F17'; MUTE = '#5B6270'; SOFT = '#F1F0EC'; CHIP = '#FAFAF8'; HEAD = '#0B0F17'; RAIL = '#3A4452'; ON = '#0B0F17'; TAB = '#FAFAF8'
+               OKB = '#DDF2E7'; OKT = '#0F7A4B'; WB = '#FFF0C7'; WT = '#8A5700'; FB = '#FDE3E0'; FT = '#B3261E'; IB = '#F1F0EC'; IT = '#5B6270' }
+    dark  = @{ BG = '#121821'; CARD = '#1A212C'; LINE = '#2A3242'; BAR = '#3A4452'; TEXT = '#F3F4F6'; MUTE = '#8B94A3'; SOFT = '#232B38'; CHIP = '#121821'; HEAD = '#0B0F17'; RAIL = '#3A4452'; ON = '#0B0F17'; TAB = '#2F3A4B'
+               OKB = '#0F3A29'; OKT = '#5ED39B'; WB = '#43330A'; WT = '#FFC83D'; FB = '#4A1C18'; FT = '#FF8A80'; IB = '#2A3242'; IT = '#8B94A3' }
 }
 
-function Say($Text, $Icon = 'Information', $Buttons = 'OK') { [Windows.Forms.MessageBox]::Show($Form, $Text, 'MERO Deploy Studio', $Buttons, $Icon) }
+function Get-Look {    # what was picked last time, or else what Windows is set to
+    try { $Saved = "$((Get-Content -LiteralPath $LookFile -Raw -ErrorAction Stop | ConvertFrom-Json).Look)" } catch { }
+    if ($Saved -in 'light', 'dark') { return $Saved }
+    try { if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction Stop).AppsUseLightTheme -eq 0) { return 'dark' } } catch { }
+    'light'
+}
+$Look = Get-Look
+
+# ---- How each kind of control is drawn ----
+$Styles = @'
+<Style x:Key="Thumb" TargetType="Thumb"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Thumb"><Border CornerRadius="3" Background="{DynamicResource BAR}" Margin="2"/></ControlTemplate></Setter.Value></Setter></Style>
+<Style x:Key="Page" TargetType="RepeatButton"><Setter Property="Focusable" Value="False"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></Setter.Value></Setter></Style>
+<Style TargetType="ScrollBar">
+ <Setter Property="Width" Value="10"/><Setter Property="MinWidth" Value="10"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar"><Track x:Name="PART_Track" IsDirectionReversed="True">
+  <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource Page}" Command="ScrollBar.PageUpCommand"/></Track.DecreaseRepeatButton>
+  <Track.Thumb><Thumb Style="{StaticResource Thumb}"/></Track.Thumb>
+  <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource Page}" Command="ScrollBar.PageDownCommand"/></Track.IncreaseRepeatButton></Track></ControlTemplate></Setter.Value></Setter>
+ <Style.Triggers><Trigger Property="Orientation" Value="Horizontal">
+  <Setter Property="Width" Value="Auto"/><Setter Property="MinWidth" Value="0"/><Setter Property="Height" Value="10"/><Setter Property="MinHeight" Value="10"/>
+  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar"><Track x:Name="PART_Track">
+   <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource Page}" Command="ScrollBar.PageLeftCommand"/></Track.DecreaseRepeatButton>
+   <Track.Thumb><Thumb Style="{StaticResource Thumb}"/></Track.Thumb>
+   <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource Page}" Command="ScrollBar.PageRightCommand"/></Track.IncreaseRepeatButton></Track></ControlTemplate></Setter.Value></Setter>
+ </Trigger></Style.Triggers>
+</Style>
+
+<Style x:Key="Ring"><Setter Property="Control.Template"><Setter.Value><ControlTemplate><Rectangle Stroke="#FF5A1F" StrokeThickness="2" RadiusX="6" RadiusY="6" Margin="-1"/></ControlTemplate></Setter.Value></Setter></Style>
+<Style x:Key="Stop" TargetType="Button">
+ <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="Background" Value="Transparent"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource Ring}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+  <Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="Transparent" BorderThickness="0,3,0,0" CornerRadius="8,8,0,0" Padding="6,9,6,13"><ContentPresenter/></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#1FFFFFFF"/></Trigger>
+   <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="#8B94A3"/></Trigger>
+   <Trigger Property="Tag" Value="on"><Setter TargetName="B" Property="Background" Value="{DynamicResource TAB}"/><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/><Setter Property="Foreground" Value="{DynamicResource TEXT}"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+<Style x:Key="Head" TargetType="Button">
+ <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Height" Value="32"/><Setter Property="Margin" Value="4,0,0,0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{StaticResource Ring}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+  <Border x:Name="B" Background="Transparent" CornerRadius="5" Padding="11,0,11,1"><StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+   <TextBlock FontFamily="Segoe MDL2 Assets" Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontSize="14" FontWeight="Normal" VerticalAlignment="Center"/>
+   <ContentPresenter x:Name="C" VerticalAlignment="Center" Margin="8,0,0,0"/></StackPanel></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="Content" Value="{x:Null}"><Setter TargetName="C" Property="Visibility" Value="Collapsed"/></Trigger>
+   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#1FFFFFFF"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+
+<Style x:Key="Main" TargetType="Button">
+ <Setter Property="Foreground" Value="#0B0F17"/><Setter Property="Background" Value="#FF5A1F"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="MinHeight" Value="36"/><Setter Property="Padding" Value="18,0,18,1"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+  <Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="5" Padding="{TemplateBinding Padding}"><StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+   <TextBlock x:Name="G" FontFamily="Segoe MDL2 Assets" Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" FontSize="13" FontWeight="Normal" VerticalAlignment="Center" Margin="0,1,9,0"/>
+   <ContentPresenter VerticalAlignment="Center"/></StackPanel></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="Tag" Value="{x:Null}"><Setter TargetName="G" Property="Visibility" Value="Collapsed"/></Trigger>
+   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.88"/></Trigger>
+   <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="{DynamicResource TEXT}"/></Trigger>
+   <Trigger Property="IsEnabled" Value="False"><Setter TargetName="B" Property="Background" Value="{DynamicResource SOFT}"/><Setter Property="Foreground" Value="{DynamicResource MUTE}"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+<Style x:Key="Line" TargetType="Button" BasedOn="{StaticResource Main}"><Setter Property="Foreground" Value="{DynamicResource TEXT}"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="{DynamicResource BAR}"/></Style>
+<Style x:Key="Small" TargetType="Button" BasedOn="{StaticResource Line}"><Setter Property="MinHeight" Value="28"/><Setter Property="Padding" Value="12,0,12,1"/><Setter Property="FontSize" Value="12"/></Style>
+
+<Style x:Key="Link" TargetType="Button">
+ <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="HorizontalAlignment" Value="Left"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+  <Border x:Name="B" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,1"><ContentPresenter/></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/></Trigger>
+   <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+<Style x:Key="Icon" TargetType="Button">
+ <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="Width" Value="26"/><Setter Property="Height" Value="26"/><Setter Property="Foreground" Value="{DynamicResource MUTE}"/><Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="12"/><Setter Property="VerticalAlignment" Value="Top"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+  <Border x:Name="B" Background="Transparent" CornerRadius="5"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource LINE}"/></Trigger>
+   <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource LINE}"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+
+<Style TargetType="TextBox">
+ <Setter Property="Foreground" Value="{DynamicResource TEXT}"/><Setter Property="Background" Value="{DynamicResource CARD}"/><Setter Property="BorderBrush" Value="{DynamicResource BAR}"/><Setter Property="CaretBrush" Value="{DynamicResource TEXT}"/><Setter Property="SelectionBrush" Value="#FF5A1F"/>
+ <Setter Property="Padding" Value="7,5,7,6"/><Setter Property="FontSize" Value="13"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
+  <Border x:Name="B" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="5"><ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"/></Border>
+  <ControlTemplate.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+<Style x:Key="Read" TargetType="TextBox">
+ <Setter Property="Foreground" Value="{DynamicResource TEXT}"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="AcceptsReturn" Value="True"/><Setter Property="IsTabStop" Value="False"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="SelectionBrush" Value="#FF5A1F"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox"><ScrollViewer x:Name="PART_ContentHost" Margin="-2,0,-2,0"/></ControlTemplate></Setter.Value></Setter>
+</Style>
+
+<Style TargetType="CheckBox">
+ <Setter Property="Foreground" Value="{DynamicResource TEXT}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox"><StackPanel Orientation="Horizontal" Background="Transparent">
+  <Border x:Name="B" Width="18" Height="18" CornerRadius="4" BorderThickness="1" BorderBrush="{DynamicResource BAR}" Background="{DynamicResource CARD}" VerticalAlignment="Center">
+   <TextBlock x:Name="M" FontFamily="Segoe MDL2 Assets" Text="&#xE73E;" FontSize="11" Foreground="#0B0F17" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/></Border>
+  <ContentPresenter Margin="9,0,0,1" VerticalAlignment="Center"/></StackPanel>
+  <ControlTemplate.Triggers>
+   <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/></Trigger>
+   <Trigger Property="IsChecked" Value="True"><Setter TargetName="B" Property="Background" Value="#FF5A1F"/><Setter TargetName="B" Property="BorderBrush" Value="#FF5A1F"/><Setter TargetName="M" Property="Visibility" Value="Visible"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+
+<Style x:Key="Cut" TargetType="Separator"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator"><Border Height="1" Background="{DynamicResource LINE}" Margin="6,5,6,5"/></ControlTemplate></Setter.Value></Setter></Style>
+<Style x:Key="Tab" TargetType="RadioButton">
+ <Setter Property="Foreground" Value="{DynamicResource MUTE}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="4,0,0,0"/><Setter Property="FocusVisualStyle" Value="{StaticResource Ring}"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+  <Border x:Name="B" CornerRadius="5" Padding="12,6,12,7" Background="Transparent"><ContentPresenter/></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource SOFT}"/></Trigger>
+   <Trigger Property="IsChecked" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource TEXT}"/><Setter Property="Foreground" Value="{DynamicResource BG}"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+
+<Style TargetType="ContextMenu">
+ <Setter Property="Foreground" Value="{DynamicResource TEXT}"/><Setter Property="FontFamily" Value="Segoe UI"/><Setter Property="FontSize" Value="13"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
+  <Border Background="{DynamicResource CARD}" BorderBrush="{DynamicResource BAR}" BorderThickness="1" CornerRadius="8" Padding="5"><ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="600"><StackPanel IsItemsHost="True"/></ScrollViewer></Border></ControlTemplate></Setter.Value></Setter>
+</Style>
+<Style TargetType="MenuItem">
+ <Setter Property="Cursor" Value="Hand"/>
+ <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
+  <Border x:Name="B" Background="Transparent" CornerRadius="5" Padding="12,7,20,8"><ContentPresenter ContentSource="Header" RecognizesAccessKey="False"/></Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource SOFT}"/></Trigger>
+   <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+  </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+</Style>
+'@
+
+$Head = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="{DynamicResource BG}" Foreground="{DynamicResource TEXT}" FontFamily="Segoe UI" FontSize="13.5" UseLayoutRounding="True" TextOptions.TextFormattingMode="Ideal"'
+
+# The five stops of the job, in the order you do them: name, words, icon
+$Stops = @('Edit', 'Edit script', 'E70F'), @('Check', 'Check package', 'E73E'), @('Test', 'Test in Sandbox', 'E768'), @('Wrap', 'Wrap for Intune', 'E7B8'), @('Intune', 'Add to Intune', 'E898')
+
+$MainXaml = @'
+<Window %HEAD% Title="MERO Deploy Studio" Width="1280" Height="840" MinWidth="960" MinHeight="560" WindowStartupLocation="CenterScreen">
+<Window.Resources>%RES%</Window.Resources>
+<Grid x:Name="Root"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+
+<Border Background="{DynamicResource HEAD}" Padding="20,13,20,0"><StackPanel>
+ <DockPanel Margin="8,0,0,13">
+  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+   <Button x:Name="New" Style="{StaticResource Head}" Tag="&#xE710;" Content="New package"/>
+   <Button x:Name="Open" Style="{StaticResource Head}" Tag="&#xE8B7;" Content="Open package"/>
+   <Button x:Name="More" Style="{StaticResource Head}" Tag="&#xE712;" Content="More"/>
+   <Button x:Name="Theme" Style="{StaticResource Head}"/>
+  </StackPanel>
+  <TextBlock x:Name="Title" MaxWidth="430" Foreground="#FFFFFF" FontSize="21" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+  <TextBlock x:Name="Path" Foreground="#C8CED8" FontFamily="Consolas" FontSize="12.5" VerticalAlignment="Center" Margin="14,4,12,0" TextTrimming="CharacterEllipsis"/>
+ </DockPanel>
+ <Grid x:Name="Route">
+  <Grid VerticalAlignment="Top" Margin="0,27,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8*"/><ColumnDefinition/></Grid.ColumnDefinitions><Border Grid.Column="1" Height="4" Background="{DynamicResource RAIL}"/></Grid>
+  <UniformGrid Rows="1">%STOPS%</UniformGrid>
+ </Grid>
+</StackPanel></Border>
+
+<ScrollViewer x:Name="Body" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False"/>
+<DockPanel x:Name="Editor" Grid.Row="1" Margin="36,24,22,0" Visibility="Collapsed">
+ <DockPanel DockPanel.Dock="Top" Margin="0,0,14,10"><StackPanel x:Name="Tabs" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"/><TextBlock Text="Edit script" FontSize="25" FontWeight="SemiBold"/></DockPanel>
+ <Grid x:Name="Pages"/>
+</DockPanel>
+
+<Border Grid.Row="2" Background="{DynamicResource CARD}" BorderBrush="{DynamicResource LINE}" BorderThickness="0,1,0,0" Padding="36,14,36,14"><DockPanel MinHeight="38">
+ <StackPanel x:Name="Foot" DockPanel.Dock="Right" Orientation="Horizontal"/>
+ <TextBlock x:Name="Status" Foreground="{DynamicResource MUTE}" VerticalAlignment="Center" Margin="0,0,16,0" TextTrimming="CharacterEllipsis"/>
+</DockPanel></Border>
+</Grid></Window>
+'@
+$MainXaml = $MainXaml.Replace('%STOPS%', $(foreach ($One in $Stops) {
+    "<Button x:Name=`"Stop$($One[0])`" Uid=`"go:$($One[0])`" Style=`"{StaticResource Stop}`"><StackPanel>" +
+    "<Border x:Name=`"Node$($One[0])`" Width=`"34`" Height=`"34`" CornerRadius=`"17`" BorderThickness=`"4`" HorizontalAlignment=`"Center`"><TextBlock x:Name=`"Glyph$($One[0])`" FontFamily=`"Segoe MDL2 Assets`" FontSize=`"13`" HorizontalAlignment=`"Center`" VerticalAlignment=`"Center`"/></Border>" +
+    "<TextBlock Text=`"$($One[1])`" FontSize=`"14.5`" FontWeight=`"SemiBold`" HorizontalAlignment=`"Center`" Margin=`"0,6,0,0`"/><TextBlock x:Name=`"Sub$($One[0])`" FontSize=`"12`" Opacity=`"0.82`" HorizontalAlignment=`"Center`" TextTrimming=`"CharacterEllipsis`" Margin=`"0,1,0,0`"/></StackPanel></Button>"
+}))
+
+$SayXaml = @'
+<Window %HEAD% Title="MERO Deploy Studio" SizeToContent="WidthAndHeight" MinWidth="380" MaxWidth="600" ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner">
+<Window.Resources>%RES%</Window.Resources>
+<DockPanel>
+ <Border DockPanel.Dock="Bottom" Background="{DynamicResource CARD}" BorderBrush="{DynamicResource LINE}" BorderThickness="0,1,0,0" Padding="22,14,22,14"><StackPanel x:Name="Buttons" Orientation="Horizontal" HorizontalAlignment="Right"/></Border>
+ <Grid Margin="22,22,26,22"><Grid.ColumnDefinitions><ColumnDefinition Width="50"/><ColumnDefinition/></Grid.ColumnDefinitions>
+  <Border x:Name="Chip" Width="34" Height="34" CornerRadius="17" VerticalAlignment="Top" HorizontalAlignment="Left"><TextBlock x:Name="Mark" FontFamily="Segoe MDL2 Assets" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+  <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" MaxHeight="460" Focusable="False"><TextBox x:Name="Text" Style="{StaticResource Read}" Margin="0,6,8,0" MaxWidth="480"/></ScrollViewer>
+ </Grid>
+</DockPanel></Window>
+'@
+
+$AskXaml = @'
+<Window %HEAD% Width="580" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner">
+<Window.Resources>%RES%</Window.Resources>
+<DockPanel>
+ <Border DockPanel.Dock="Bottom" Background="{DynamicResource CARD}" BorderBrush="{DynamicResource LINE}" BorderThickness="0,1,0,0" Padding="22,14,22,14"><StackPanel>
+  <Grid><Button x:Name="Add" Style="{StaticResource Line}" HorizontalAlignment="Left" Visibility="Collapsed"/><Button x:Name="Ok" Style="{StaticResource Main}" HorizontalAlignment="Right" MinWidth="170" IsDefault="True"/></Grid>
+  <TextBlock x:Name="Tip" Text="Best logo: a wide PNG, about 800 x 160, that looks good on white. Any size works, and big ones are shrunk to fit." FontSize="12" Foreground="{DynamicResource MUTE}" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
+ </StackPanel></Border>
+ <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="Fields" Margin="22,18,22,6"/></ScrollViewer>
+</DockPanel></Window>
+'@
+
+# ---- Windows and dialogs ----
+function New-Window($Xaml) {    # returns the window and everything in it that has a name
+    $Brushes = ($Looks[$Look].GetEnumerator() | ForEach-Object { "<SolidColorBrush x:Key=`"$($_.Key)`" Color=`"$($_.Value)`"/>" }) -join ''
+    $Window  = [Windows.Markup.XamlReader]::Parse($Xaml.Replace('%HEAD%', $Head).Replace('%RES%', $Brushes + $Styles))
+    $Parts   = @{ Window = $Window }
+    foreach ($Name in [regex]::Matches($Xaml, 'x:Name="(\w+)"') | ForEach-Object { $_.Groups[1].Value }) { $Parts[$Name] = $Window.FindName($Name) }
+    if (Test-Path -LiteralPath $IconFile) { try { $Window.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([Uri]$IconFile) } catch { } }
+    $Window.Add_SourceInitialized({ Set-TitleBar $this })
+    $Parts
+}
+
+function Set-TitleBar($Window) {    # a dark title bar in dark mode, and the main window's in the colour of its header, where Windows can do it
+    try {
+        $Main = $UI -and $Window -eq $UI.Window
+        $Num  = (New-Object Windows.Interop.WindowInteropHelper $Window).Handle
+        $Dark = [int]($Main -or $Look -eq 'dark')
+        [void][Mero.Shell]::DwmSetWindowAttribute($Num, 20, [ref]$Dark, 4)
+        if ($Main) { $Tone = $Looks[$Look].HEAD; $Tone = [Convert]::ToInt32($Tone.Substring(5, 2) + $Tone.Substring(3, 2) + $Tone.Substring(1, 2), 16); [void][Mero.Shell]::DwmSetWindowAttribute($Num, 35, [ref]$Tone, 4) }    # Windows 11
+    } catch { }
+}
+
+$Open = New-Object Collections.ArrayList    # the windows that are open, the newest last
+
+function Get-Top { $Top = @($Open)[-1]; if ($Top -and $Top.IsVisible) { $Top } }
+
+function Show-Dialog($Window) {    # shows it over the newest window and waits. True if they pressed the main button
+    $Top = Get-Top
+    if ($Top) { $Window.Owner = $Top } else { $Window.WindowStartupLocation = 'CenterScreen' }
+    [void]$Open.Add($Window)
+    try { [bool]$Window.ShowDialog() } finally { $Open.Remove($Window) }
+}
+
+function Wait-Window { $UI.Window.Dispatcher.Invoke([Action]{ }, [Windows.Threading.DispatcherPriority]::Background) }    # lets the window draw while a job runs
+
+function Say($Text, $Icon = 'Information', $Buttons = 'OK', $Default) {    # a message, returns the button they pressed
+    $D    = New-Window $SayXaml
+    $Got  = @{ Is = '' }
+    $Kind = @{ Information = 0xE946, 'I'; Warning = 0xE7BA, 'W'; Question = 0xE897, 'I' }[$Icon]
+    $D.Mark.Text = [string][char]$Kind[0]
+    $D.Chip.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, "$($Kind[1])B")
+    $D.Mark.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, "$($Kind[1])T")
+    $D.Text.Text = "$Text"
+    $Names = @{ OK = @('OK'); YesNo = 'Yes', 'No'; YesNoCancel = 'Yes', 'No', 'Cancel' }[$Buttons]
+    if (-not $Default) { $Default = $Names[0] }
+    foreach ($Name in $Names) {
+        $B = New-Object Windows.Controls.Button
+        $B.Content   = $Name
+        $B.MinWidth  = 96
+        $B.Margin    = '8,0,0,0'
+        $B.Style     = $D.Window.FindResource($(if ($Name -eq $Names[0]) { 'Main' } else { 'Line' }))
+        $B.IsDefault = $Name -eq $Default
+        $B.IsCancel  = $Name -eq 'Cancel' -or $Buttons -eq 'OK'
+        $B.Add_Click({ $Got.Is = "$($this.Content)"; $D.Window.Close() })
+        [void]$D.Buttons.Children.Add($B)
+        if ($B.IsDefault) { $First = $B }
+    }
+    $D.Window.Add_Loaded({ [void]$First.Focus() })
+    $D.Window.Add_Closing({ if (-not $Got.Is -and $Buttons -eq 'YesNo') { $_.Cancel = $true } })    # a yes or no question has to be answered
+    [void](Show-Dialog $D.Window)
+    if ($Got.Is) { $Got.Is } elseif ($Buttons -eq 'OK') { 'OK' } else { 'Cancel' }
+}
+
+function Select-File($Title, $Filter, $SaveAs) {    # the path they picked, or nothing
+    $Ask = if ($SaveAs) { New-Object Microsoft.Win32.SaveFileDialog } else { New-Object Microsoft.Win32.OpenFileDialog }
+    if ($Title)  { $Ask.Title = $Title }
+    if ($SaveAs) { $Ask.FileName = $SaveAs }
+    $Ask.Filter = $Filter
+    $Top = Get-Top
+    if ($(if ($Top) { $Ask.ShowDialog($Top) } else { $Ask.ShowDialog() })) { $Ask.FileName }
+}
+
+function Select-Folder($Text, $Start) {
+    $Pick = New-Object Windows.Forms.FolderBrowserDialog
+    $Pick.Description  = $Text
+    $Pick.SelectedPath = if ($Start) { $Start } else { Join-Path $env:USERPROFILE 'Downloads' }
+    $Top  = Get-Top
+    $Over = New-Object Windows.Forms.NativeWindow    # so the picker opens over Studio and not behind it
+    try {
+        if ($Top) { $Over.AssignHandle((New-Object Windows.Interop.WindowInteropHelper $Top).Handle) }
+        if ($(if ($Top) { $Pick.ShowDialog($Over) } else { $Pick.ShowDialog() }) -eq 'OK') { $Pick.SelectedPath }
+    }
+    finally { $Over.ReleaseHandle() }
+}
+
+function Select-Installer($Title) { Select-File $Title 'Installers (*.exe;*.msi)|*.exe;*.msi' }
 
 function Get-OnlineSwitch($Path, $Name, $Version) {    # looks the switch up, asks, and returns it if they say yes
-    $Form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    [Windows.Input.Mouse]::OverrideCursor = [Windows.Input.Cursors]::Wait
     try { $Hit = Find-WingetSwitch $Path $Name.Trim() $Version.Trim() } catch { $Hit = $null }
-    $Form.Cursor = [Windows.Forms.Cursors]::Default
+    [Windows.Input.Mouse]::OverrideCursor = $null
     if (-not $Hit) { [void](Say "Nothing found for '$Name' $Version in Microsoft's winget catalogue.`n`nThis needs the internet, and for an app Studio does not know it needs winget on this PC. Check the app name and version, or look on the vendor's site." 'Warning'); return }
     if (-not $Hit.Silent) { [void](Say "winget lists $($Hit.Id) $($Hit.Version) as installer type '$($Hit.InstallerType)' but gives no silent switch. Look on the vendor's site." 'Warning'); return }
     $Sure = if ($Hit.Exact) { 'It is exactly your file (same SHA-256).' } else { 'Your exact file is not listed, so this comes from another build of the same app.' }
     if ((Say "winget lists $($Hit.Id) $($Hit.Version).`n$Sure`n`nSilent switch:  $($Hit.Silent)`n`nUse it? Test in Sandbox before you deploy." 'Question' 'YesNo') -eq 'Yes') { $Hit.Silent }
 }
 
-function Update-Window {
-    if ($Folder) {
-        $Form.Cursor = [Windows.Forms.Cursors]::WaitCursor
-        if ($Whole) { Test-AllPackage $Whole } else { Test-Package }
-        $Web.DocumentText = $Html
-        $Form.Text   = if ($Whole) { 'Folder check - MERO Deploy Studio' } else { "$(if ($Pack) { Get-PackageName } else { Split-Path $Folder -Leaf }) - MERO Deploy Studio" }
-        $Form.Cursor = [Windows.Forms.Cursors]::Default
-    }
-    else { $Web.DocumentText = Get-Welcome }
-    $Ready = $Folder -and $Pack -and -not $Fails
-    $Wrap.Enabled = $Sandbox.Enabled = [bool]$Ready    # no wrapping while there is something to fix
-    $Wrap.BackColor = if ($Ready) { $Orange } else { [Drawing.ColorTranslator]::FromHtml('#2A3242') }
-    $Again.Enabled = [bool]$Folder
-    $Recipe.Enabled = $Edit.Enabled = [bool]$Pack
-}
-
-function Busy($Button, $Text, $Job) {    # runs a job with the buttons off, and shows what went wrong if it fails
-    $Was = $Button.Text
-    $Button.Text = $Text
-    $Bar.Enabled = $false
-    $Form.UseWaitCursor = $true
-    [Windows.Forms.Application]::DoEvents()
-    try     { & $Job }
-    catch   { [void](Say "$_" 'Warning') }
-    finally { $Button.Text = $Was; $Bar.Enabled = $true; $Form.UseWaitCursor = $false }
-}
-
 function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find) {    # a small form, returns false if cancelled
-    $Ask = New-Object Windows.Forms.Form
-    $Ask.Text = $Title
-    $Ask.Icon = $Form.Icon
-    $Ask.StartPosition = 'CenterParent'
-    $Ask.FormBorderStyle = 'FixedDialog'
-    $Ask.MaximizeBox = $Ask.MinimizeBox = $false
-    $Ask.BackColor = [Drawing.ColorTranslator]::FromHtml('#FAFAF8')
-    $Ask.Font = New-Object Drawing.Font('Segoe UI', 9.5)
-
+    $D = New-Window $AskXaml
+    $D.Window.Title     = $Title
+    $D.Window.MaxHeight = [Windows.SystemParameters]::WorkArea.Height - 30    # small screen: the boxes scroll, so the button can always be reached
     $Boxes = @{}
-    $Top   = 14
     foreach ($Field in $Fields) {    # name, label, height
-        $Label = New-Object Windows.Forms.Label
-        $Label.Text = $Field[1]
-        $Label.SetBounds(20, $Top, 480, 20)
-        $Box = New-Object Windows.Forms.TextBox
-        if ($Field[2]) { $Box.Multiline = $true; $Box.AcceptsReturn = $true; $Box.ScrollBars = 'Vertical' }
-        $Box.Text = $Answers[$Field[0]]
-        $Box.SetBounds(20, ($Top + 21), 480, $(if ($Field[2]) { $Field[2] } else { 26 }))
-        $Ask.Controls.Add($Label)
-        $Ask.Controls.Add($Box)
+        $Label = New-Object Windows.Controls.TextBlock
+        $Label.Text         = $Field[1]
+        $Label.TextWrapping = 'Wrap'
+        $Label.FontSize     = 12.5
+        $Label.Margin       = '0,0,0,5'
+        $Box = New-Object Windows.Controls.TextBox
+        if ($Field[2]) { $Box.AcceptsReturn = $true; $Box.TextWrapping = 'Wrap'; $Box.VerticalScrollBarVisibility = 'Auto'; $Box.Height = $Field[2] }
+        $Box.Text   = "$($Answers[$Field[0]])"
+        $Box.Margin = '0,0,0,12'
+        [void]$D.Fields.Children.Add($Label)
+        [void]$D.Fields.Children.Add($Box)
         $Boxes[$Field[0]] = $Box
-        $Top += 31 + $Box.Height
+        if (-not $Start) { $Start = $Box }
     }
     if ($Find -and $Boxes.InstallArgs) {    # an .exe: offer to look its silent switch up
-        $Seek = New-Object Windows.Forms.Button
-        $Seek.Text = 'Look up the silent switch online (winget)'
-        $Seek.SetBounds(20, ($Top + 4), 480, 30)
-        $Seek.FlatStyle = 'Flat'
+        $Seek = New-Object Windows.Controls.Button
+        $Seek.Content = 'Look up the silent switch online (winget)'
+        $Seek.Style   = $D.Window.FindResource('Line')
+        $Seek.Margin  = '0,0,0,12'
         $Seek.Add_Click({ $New = Get-OnlineSwitch $Find $Boxes.AppName.Text $Boxes.Version.Text; if ($New) { $Boxes.InstallArgs.Text = $New } })
-        $Ask.Controls.Add($Seek)
-        $Top += 40
+        [void]$D.Fields.Children.Add($Seek)
     }
-    $Ok = New-Object Windows.Forms.Button
-    $Ok.Text = $OkText
-    $Ok.SetBounds(310, ($Top + 8), 190, 36)
-    $Ok.FlatStyle = 'Flat'
-    $Ok.FlatAppearance.BorderSize = 0
-    $Ok.BackColor = $Orange
-    $Ok.ForeColor = $Navy
-    $Ok.DialogResult = 'OK'
-    $Ask.Controls.Add($Ok)
-    $Ask.AcceptButton = $Ok
+    $D.Ok.Content = $OkText
+    $D.Ok.Add_Click({ $D.Window.DialogResult = $true })
     if ($Logo) {
-        $Add = New-Object Windows.Forms.Button
-        $Add.Text = if (Get-CompanyLogo) { 'Change company logo' } else { 'Add company logo' }
-        $Add.SetBounds(20, ($Top + 8), 190, 36)
-        $Add.Add_Click({
-            $Pick = New-Object Windows.Forms.OpenFileDialog
-            $Pick.Title  = 'Pick your company logo'
-            $Pick.Filter = 'Pictures (*.png;*.jpg;*.jpeg;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.bmp;*.gif'
-            if ($Pick.ShowDialog($Ask) -ne 'OK') { return }
+        $D.Add.Visibility = $D.Tip.Visibility = 'Visible'
+        $D.Add.Content = if (Get-CompanyLogo) { 'Change company logo' } else { 'Add company logo' }
+        $D.Add.Add_Click({
+            $File = Select-File 'Pick your company logo' 'Pictures (*.png;*.jpg;*.jpeg;*.bmp;*.gif)|*.png;*.jpg;*.jpeg;*.bmp;*.gif'
+            if (-not $File) { return }
             try {
-                $Old = [Drawing.Image]::FromFile($Pick.FileName)
+                $Old = [Drawing.Image]::FromFile($File)
                 $Scale = [Math]::Min(1.0, [Math]::Min(800.0 / $Old.Width, 320.0 / $Old.Height))    # shrink big logos, keep the shape
                 $Png   = New-Object Drawing.Bitmap $Old, ([Math]::Max(1, [int]($Old.Width * $Scale))), ([Math]::Max(1, [int]($Old.Height * $Scale)))
                 $Old.Dispose()
                 $Png.Save((Join-Path $PSScriptRoot 'Company.png'), [Drawing.Imaging.ImageFormat]::Png)
-                $Add.Text = 'Logo added'
+                $Png.Dispose()
+                $D.Add.Content = 'Logo added'
             }
             catch { [void](Say "That picture could not be used. $_" 'Warning') }
         })
-        $Ask.Controls.Add($Add)
-        $Tip = New-Object Windows.Forms.Label
-        $Tip.Text = 'Best logo: a wide PNG, about 800 x 160, that looks good on white. Any size works, and big ones are shrunk to fit.'
-        $Tip.Font = New-Object Drawing.Font('Segoe UI', 8.5)
-        $Tip.ForeColor = [Drawing.ColorTranslator]::FromHtml('#4B5563')
-        $Tip.SetBounds(20, ($Top + 50), 480, 34)
-        $Ask.Controls.Add($Tip)
-        $Top += 36
     }
-    $Room = [Windows.Forms.Screen]::FromControl($Form).WorkingArea.Height - 50
-    $Ask.AutoScroll = $Top + 58 -gt $Room    # small screen: scroll, so the button can always be reached
-    $Ask.ClientSize = New-Object Drawing.Size($(if ($Ask.AutoScroll) { 540 } else { 520 }), [Math]::Min($Top + 58, $Room))
-    if ($Ask.ShowDialog($Form) -ne 'OK') { return $false }
+    $D.Window.Add_Loaded({ if ($Start) { [void]$Start.Focus(); $Start.CaretIndex = $Start.Text.Length } })
+    if (-not (Show-Dialog $D.Window)) { return $false }
     foreach ($Name in $Boxes.Keys) { $Answers[$Name] = $Boxes[$Name].Text.Trim() }
     $true
 }
@@ -1933,9 +2148,9 @@ function Show-Extract($Path) {    # extracts a self-extracting .exe to a folder 
     $To = $Base = Join-Path $In "$([IO.Path]::GetFileNameWithoutExtension($Path)) extracted"
     $Num = 1
     while (Test-Path -LiteralPath $To) { $Num++; $To = "$Base $Num" }    # never touch a folder that is already there
-    $Form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    [Windows.Input.Mouse]::OverrideCursor = [Windows.Input.Cursors]::Wait
     try { Expand-Installer $Path $To } catch { $Problem = "$_" }
-    $Form.Cursor = [Windows.Forms.Cursors]::Default
+    [Windows.Input.Mouse]::OverrideCursor = $null
     if ($Problem) { [void](Say $Problem 'Warning'); return }
     $Inside = @(Get-ChildItem -LiteralPath $To -Recurse -File | Where-Object { $_.Extension -in '.msi', '.msp', '.exe' } | Sort-Object { $_.Extension -ne '.msi' }, { -$_.Length } | Select-Object -First 6)
     $List   = if ($Inside) { "Installers inside:`n" + (($Inside | ForEach-Object { '   ' + $_.FullName.Substring($To.Length + 1) }) -join "`n") + "`n`nTo package one of them, press New package and pick it. If it has files beside it (.cab, .msp, setup.ini), copy those into the package's Files folder too." }
@@ -1987,19 +2202,12 @@ function Show-NewPackage($Path, $Update) {    # asks for the settings, returns t
     if ($In) { New-Package $Path $Set $In }
 }
 
-function Select-Installer($Title) {
-    $Ask = New-Object Windows.Forms.OpenFileDialog
-    $Ask.Title  = $Title
-    $Ask.Filter = 'Installers (*.exe;*.msi)|*.exe;*.msi'
-    if ($Ask.ShowDialog($Form) -eq 'OK') { $Ask.FileName }
-}
-
-function Open-Made($Made) { if ($Made) { Set-PackageFolder $Made; $script:JustMade = $true; Update-Window } }
+function Open-Made($Made, $At = 'Check') { if ($Made) { Set-PackageFolder $Made; $script:JustMade = $script:Fresh = $true; $script:Stop = $At; Update-Window } }    # $At = the stop to open on
 
 function Start-Sandbox([switch]$Upgrade) {
     $Exe = "$env:windir\System32\WindowsSandbox.exe"
     if (-not (Test-Path $Exe)) { throw "Windows Sandbox is not turned on. It needs Windows Pro or Enterprise.`n`nSearch the Start menu for 'Turn Windows features on or off', tick Windows Sandbox and restart." }
-    $Online = [Windows.Forms.MessageBox]::Show($Form, "Does this installer need the internet?`n`nNo is safer. With Yes, it can also reach your own network while the test runs.", 'MERO Deploy Studio', 'YesNo', 'Question', 'Button2') -eq 'Yes'
+    $Online = (Say "Does this installer need the internet?`n`nNo is safer. With Yes, it can also reach your own network while the test runs." 'Question' 'YesNo' 'No') -eq 'Yes'
     if (-not $Upgrade) { Start-Process $Exe "`"$(New-SandboxTest '' '' $Online)`""; return }
     $Old = Select-Installer $(if ($Pack.Remove) { "Pick an installer for $($Pack.App), to put on before removing it" } else { "Pick an OLDER installer for $($Pack.App)" })
     if (-not $Old) { return }
@@ -2017,191 +2225,203 @@ function Open-RawScript($Path) {
     Start-Process $(if (Test-Path $Ise) { $Ise } else { 'notepad.exe' }) "`"$Path`""
 }
 
-function Show-Editor {    # settings in boxes, extra steps in tabs, and the raw script one click away
+# ---- The script editor: settings in boxes, extra steps in tabs, and the raw script one click away ----
+$EditFields = @(    # heading, then name, label, hint, kind
+    @('The app',         @('AppName', 'App name', 'As shown in Add or Remove Programs', 'text'), @('Version', 'Version you are deploying', 'Numbers only, such as 3.0.24', 'text'), @('Branch', 'One release line only', 'Such as 8.0 x64, or blank', 'text'), @('Developer', 'Developer', 'Shown in the script header', 'plain')),
+    @('The installer',   @('Installer', 'Installer file', 'In the Files folder', 'text'), @('InstallArgs', 'Silent switch for an .exe', 'Or properties for an .msi, such as INSTALLLEVEL=3', 'text'), @('UninstallArgs', 'Silent switch to uninstall', 'For an .exe version', 'text'), @('Transform', 'Transform (.mst)', 'In the Files folder, for an .msi', 'text')),
+    @('What people see', @('CloseApps', 'Apps to close', 'Such as vlc, with commas for more', 'list'), @('WindowTitle', 'Title of the warning window', 'Shown at the top of it', 'text'), @('WarnSeconds', 'Minutes to warn the user', '0 = no warning', 'minutes'), @('MaxDefers', 'Times they can defer', '0 = no Defer button', 'number'), @('MaxMissed', 'Close anyway after this many missed warnings', '0 = never', 'number'), @('DoneSeconds', 'Seconds to show the finished message', '0 = none', 'number')),
+    @('Older versions',  @('RemoveOld', 'Remove older versions before installing', '', 'tick'), @('TrustOpenFolder', 'Run uninstallers that users can change (not safe)', '', 'tick'), @('FullMsiLog', 'Always write the full .msi log (only for testing)', '', 'tick'))
+)
+$Ed = $null    # what is in the editor, while it is open
+
+function Add-Tab($Name, $Text, $Page) {
+    $Tab = New-Object Windows.Controls.RadioButton
+    $Tab.Content = $Text
+    $Tab.Tag     = $Name
+    $Tab.Style   = $UI.Window.FindResource('Tab')
+    $Tab.Add_Checked({ foreach ($Key in @($Ed.Pages.Keys)) { $Ed.Pages[$Key].Visibility = if ($Key -eq $this.Tag) { 'Visible' } else { 'Collapsed' } } })
+    $Page.Visibility = 'Collapsed'
+    [void]$UI.Tabs.Children.Add($Tab)
+    [void]$UI.Pages.Children.Add($Page)
+    $Ed.Pages[$Name] = $Page
+    $Ed.Tabs[$Name]  = $Tab
+}
+
+function New-Text($Text, $Size, $Colour, $Margin) {
+    $New = New-Object Windows.Controls.TextBlock
+    $New.Text = $Text; $New.FontSize = $Size; $New.Margin = $Margin; $New.TextWrapping = 'Wrap'
+    $New.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, $Colour)
+    $New
+}
+
+function New-Editor {    # reads the script and fills the editor from it
     $Path = Join-Path $Folder $Pack.Script
     $Data = Read-Script $Path
-    $Win  = New-Object Windows.Forms.Form
-    $Win.Text = "Edit $($Pack.Script)"
-    $Win.Icon = $Form.Icon
-    $Win.StartPosition = 'CenterParent'
-    $Win.ClientSize = New-Object Drawing.Size(860, 600)
-    $Win.MinimumSize = New-Object Drawing.Size(876, 560)
-    $Win.BackColor = [Drawing.ColorTranslator]::FromHtml('#FAFAF8')
-    $Win.Font = New-Object Drawing.Font('Segoe UI', 9.5)
+    $script:Ed = @{ Path = $Path; Boxes = @{}; Pages = @{}; Tabs = @{}; Was = '' }
+    $UI.Tabs.Children.Clear()
+    $UI.Pages.Children.Clear()
 
-    $Tabs = New-Object Windows.Forms.TabControl
-    $Tabs.SetBounds(14, 14, 832, 474)
-    $Tabs.Anchor = 'Top, Bottom, Left, Right'
-    $Win.Controls.Add($Tabs)
-
-    # Settings: name, label, kind
-    $Page = New-Object Windows.Forms.TabPage 'Settings'
-    $Page.BackColor = $Win.BackColor
-    $Page.AutoScroll = $true
-    $Tabs.TabPages.Add($Page)
-    $Boxes = @{}
-    $Count = 0
-    foreach ($Field in @('AppName', 'App name, as shown in Add or Remove Programs', 'text'), @('Version', 'Version you are deploying', 'text'), @('Branch', 'One release line only, such as 8.0 x64 (or blank)', 'text'),
-                       @('Installer', 'Installer file, in the Files folder', 'text'), @('CloseApps', 'Apps to close, such as vlc (commas for more)', 'list'),
-                       @('InstallArgs', 'Silent switch for an .exe, or properties for an .msi', 'text'), @('UninstallArgs', 'Silent switch to uninstall an .exe version', 'text'),
-                       @('WarnSeconds', 'Minutes to warn the user (0 = no warning)', 'minutes'), @('MaxDefers', 'Times they can defer (0 = no Defer button)', 'number'), @('MaxMissed', 'Close anyway after this many missed warnings (0 = never)', 'number'),
-                       @('DoneSeconds', 'Seconds to show the finished message (0 = none)', 'number'), @('WindowTitle', 'Title of the warning window', 'text'),
-                       @('Transform', 'Transform (.mst) in the Files folder, for an .msi', 'text'),
-                       @('Developer', 'Developer, shown in the script header', 'plain'),
-                       @('RemoveOld', 'Remove older versions before installing', 'tick'), @('TrustOpenFolder', 'Run uninstallers that users can change (not safe)', 'tick'), @('FullMsiLog', 'Always write the full .msi log (only for testing)', 'tick')) {
-        if (-not $Data.ContainsKey($Field[0])) { continue }    # an older script without this setting
-        $Left = 18 + 402 * ($Count % 2)
-        $Top  = 14 + 60 * [Math]::Floor($Count / 2)
-        $Count++
-        $Was = $Data[$Field[0]]
-        if ($Field[2] -eq 'tick') {
-            $Box = New-Object Windows.Forms.CheckBox
-            $Box.Text = $Field[1]
-            $Box.Checked = [bool]$Was
-            $Box.SetBounds($Left, ($Top + 20), 380, 28)
+    $List = New-Object Windows.Controls.StackPanel
+    $List.Margin = '0,0,14,20'
+    foreach ($Part in $EditFields) {
+        $Some = @($Part | Select-Object -Skip 1 | Where-Object { $Data.ContainsKey($_[0]) })    # an older script may not have them all
+        if (-not $Some) { continue }
+        $Row = New-Object Windows.Controls.Grid
+        foreach ($Wide in 200, 0) { $Col = New-Object Windows.Controls.ColumnDefinition; if ($Wide) { $Col.Width = New-Object Windows.GridLength $Wide }; [void]$Row.ColumnDefinitions.Add($Col) }
+        $Name = New-Text $Part[0] 15 'TEXT' '0,0,16,0'
+        $Name.FontWeight = 'SemiBold'
+        [void]$Row.Children.Add($Name)
+        $Grid = New-Object Windows.Controls.Primitives.UniformGrid
+        $Grid.Columns = if ($Some[0][3] -eq 'tick') { 1 } else { 2 }
+        $Grid.Margin  = '0,0,-22,0'
+        [Windows.Controls.Grid]::SetColumn($Grid, 1)
+        [void]$Row.Children.Add($Grid)
+        foreach ($Field in $Some) {
+            $Was  = $Data[$Field[0]]
+            $Cell = New-Object Windows.Controls.StackPanel
+            $Cell.Margin = '0,0,22,14'
+            if ($Field[3] -eq 'tick') {
+                $Box = New-Object Windows.Controls.CheckBox
+                $Box.Content   = $Field[1]
+                $Box.IsChecked = [bool]$Was
+            }
+            else {
+                $Label = New-Text $Field[1] 13.5 'TEXT' '0'
+                $Label.FontWeight = 'SemiBold'
+                [void]$Cell.Children.Add($Label)
+                [void]$Cell.Children.Add((New-Text $Field[2] 12 'MUTE' '0,0,0,5'))
+                $Box = New-Object Windows.Controls.TextBox
+                $Box.Text = switch ($Field[3]) { 'list' { $Was -join ', ' } 'minutes' { [Math]::Round($Was / 60, 1) } default { "$Was" } }
+                [Windows.Automation.AutomationProperties]::SetName($Box, "$($Field[1]). $($Field[2])")
+            }
+            $Box.Tag = $Field[3]
+            [void]$Cell.Children.Add($Box)
+            $Hit = @($Rows | Where-Object { $_.State -in 'FAIL', 'WARN' -and $_.Text -match "\`$$($Field[0])(?!\w)" } | Sort-Object { $_.State -ne 'FAIL' })[0]    # what the check said about this box
+            if ($Hit) {
+                $Tone = if ($Hit.State -eq 'FAIL') { 'FT' } else { 'WT' }
+                $Said = $Hit.Text -replace "^\`$$($Field[0]) "
+                [void]$Cell.Children.Add((New-Text ($Said.Substring(0, 1).ToUpper() + $Said.Substring(1)) 12 $Tone '0,4,0,0'))
+                if ($Field[3] -ne 'tick') { $Box.SetResourceReference([Windows.Controls.Control]::BorderBrushProperty, $Tone) }
+            }
+            [void]$Grid.Children.Add($Cell)
+            $Ed.Boxes[$Field[0]] = $Box
         }
-        else {
-            $Label = New-Object Windows.Forms.Label
-            $Label.Text = $Field[1]
-            $Label.SetBounds($Left, $Top, 380, 20)
-            $Page.Controls.Add($Label)
-            $Box = New-Object Windows.Forms.TextBox
-            $Box.Text = switch ($Field[2]) { 'list' { $Was -join ', ' } 'minutes' { [Math]::Round($Was / 60, 1) } default { "$Was" } }
-            $Box.SetBounds($Left, ($Top + 21), 380, 26)
-        }
-        $Box.Tag = $Field[2]
-        $Page.Controls.Add($Box)
-        $Boxes[$Field[0]] = $Box
+        $Line = New-Object Windows.Controls.Border
+        $Line.Child   = $Row
+        $Line.Padding = '0,18,0,6'
+        if ($List.Children.Count) { $Line.BorderThickness = '0,1,0,0'; $Line.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, 'LINE') }
+        [void]$List.Children.Add($Line)
     }
+    $Scroll = New-Object Windows.Controls.ScrollViewer
+    $Scroll.VerticalScrollBarVisibility = 'Auto'
+    $Scroll.Focusable = $false
+    $Scroll.Content   = $List
+    Add-Tab 'Settings' 'Settings' $Scroll
 
     # Extra steps: one tab for each point in the script
     foreach ($Slot in $Slots | Where-Object { $Data.ContainsKey($_) }) {
-        $Page = New-Object Windows.Forms.TabPage
-        $Page.Text = @{ BeforeInstall = 'Before install'; AfterInstall = 'After install'; BeforeUninstall = 'Before uninstall'; AfterUninstall = 'After uninstall' }[$Slot]
-        $Page.Name = $Slot
-        $Box = New-Object Windows.Forms.TextBox
-        $Box.Multiline = $true
-        $Box.AcceptsReturn = $true
-        $Box.WordWrap = $false
-        $Box.ScrollBars = 'Both'
-        $Box.Dock = 'Fill'
-        $Box.Font = New-Object Drawing.Font('Consolas', 10.5)
-        $Box.Text = $Data[$Slot]
-        $Box.Select($Box.TextLength, 0)    # or Windows selects it all, and one key press would wipe it
-        $Page.Controls.Add($Box)
-        $Tabs.TabPages.Add($Page)
-        $Boxes[$Slot] = $Box
+        $Box = New-Object Windows.Controls.TextBox
+        $Box.AcceptsReturn = $Box.AcceptsTab = $true
+        $Box.TextWrapping  = 'NoWrap'
+        $Box.HorizontalScrollBarVisibility = $Box.VerticalScrollBarVisibility = 'Auto'
+        $Box.VerticalContentAlignment = 'Top'
+        $Box.FontFamily = 'Consolas'
+        $Box.FontSize   = 13.5
+        $Box.Margin     = '0,8,14,22'
+        $Box.Text       = "$($Data[$Slot])"
+        $Box.CaretIndex = $Box.Text.Length
+        $Text = @{ BeforeInstall = 'Before install'; AfterInstall = 'After install'; BeforeUninstall = 'Before uninstall'; AfterUninstall = 'After uninstall' }[$Slot]
+        [Windows.Automation.AutomationProperties]::SetName($Box, "Your own steps, $Text")
+        Add-Tab $Slot $Text $Box
+        $Ed.Boxes[$Slot] = $Box
     }
+    $Ed.Tabs.Settings.IsChecked = $true
+    $Ed.Was = Get-EditText
+}
 
-    $Pick = New-Object Windows.Forms.ComboBox
-    $Pick.DropDownStyle = 'DropDownList'
-    $Pick.SetBounds(14, 505, 330, 28)
-    $Pick.Anchor = 'Bottom, Left'
-    [void]$Pick.Items.Add('Add a common step...')
-    foreach ($Job in $Jobs) { [void]$Pick.Items.Add($Job.Name) }
-    $Pick.SelectedIndex = 0
-    $Win.Controls.Add($Pick)
+function Get-EditText { (@($Ed.Boxes.Keys | Sort-Object | ForEach-Object { $Box = $Ed.Boxes[$_]; "$_=$(if ($Box -is [Windows.Controls.CheckBox]) { $Box.IsChecked } else { $Box.Text })" }) -join "`n") }    # everything in it, to tell if something was changed
 
-    $Hint = New-Object Windows.Forms.Label
-    $Hint.Text = 'Pick a step and Studio writes the lines for you. Nothing changes until you press Save.'
-    $Hint.ForeColor = [Drawing.ColorTranslator]::FromHtml('#4B5563')
-    $Hint.SetBounds(14, 560, 560, 22)
-    $Hint.Anchor = 'Bottom, Left'
-    $Win.Controls.Add($Hint)
+function Show-Field($Name) {    # puts the cursor in the box for this setting
+    if (-not $Ed -or -not $Ed.Boxes[$Name]) { return }
+    $Ed.Tabs.Settings.IsChecked = $true
+    Wait-Window
+    $Ed.Boxes[$Name].BringIntoView()
+    [void]$Ed.Boxes[$Name].Focus()
+}
 
-    $Raw = New-Object Windows.Forms.Button
-    $Raw.Text = 'Open raw .ps1'
-    $Raw.SetBounds(586, 500, 124, 36)
-    $Keep = New-Object Windows.Forms.Button
-    $Keep.Text = 'Save'
-    $Keep.SetBounds(722, 500, 124, 36)
-    $Keep.BackColor = $Orange
-    $Keep.ForeColor = $Navy
-    $Seek = New-Object Windows.Forms.Button
-    $Seek.Text = 'Look up switch'
-    $Seek.SetBounds(450, 500, 124, 36)
-    $Seek.Add_Click({
-        $Exe = Join-Path (Join-Path $Folder 'Files') "$($Boxes.Installer.Text)".Trim()
-        if ($Exe -notlike '*.exe' -or -not (Test-Path -LiteralPath $Exe)) { [void](Say 'This looks up the silent switch of an .exe installer in the Files folder.'); return }
-        $New = Get-OnlineSwitch $Exe $Boxes.AppName.Text $Boxes.Version.Text
-        if ($New) { $Boxes.InstallArgs.Text = $New; $Tabs.SelectedIndex = 0 }
-    })
-    foreach ($B in $Seek, $Raw, $Keep) { $B.FlatStyle = 'Flat'; $B.Anchor = 'Bottom, Right'; $Win.Controls.Add($B) }
-    $Keep.FlatAppearance.BorderSize = 0
+function Add-EditStep($Job) {    # asks what the step needs and writes its lines into the right tab
+    $File = $null
+    $Ans  = @{}
+    if ($Job.Name -eq 'Remove the desktop shortcut') { $Ans.Text = $Ed.Boxes.AppName.Text.Trim() }    # usually the same name
+    if ($Job.Pick) { $File = Select-File $Job.Name $Job.Pick; if (-not $File) { return } }
+    if ($Job.PickFolder) { $File = Select-Folder $Job.Name $Folder; if (-not $File) { return } }
+    if (($Job.Name -like '*every user*' -or $Job.Name -eq 'Copy a config or licence file') -and [IO.File]::ReadAllText($Ed.Path) -notmatch 'function Copy-ToFolder') { throw 'This script was made by an older Studio and cannot do that. Use Update to a new version to move it to the latest script. Then add this step.' }
+    if (-not $Ed.Boxes[$Job.Slot]) { throw 'This script was made by an older Studio and has no place for that step. Use Update to a new version to move it to the latest script.' }
+    if ($Job.Ask -and -not (Show-Question $Job.Name $Job.Ask $Ans 'Add this step')) { return }
+    $Lines = @(New-Step $Job $Ans $File) -join "`r`n"
+    $Box   = $Ed.Boxes[$Job.Slot]
+    $Box.Text = "$($Box.Text.TrimEnd())`r`n$Lines".Trim()
+    $Ed.Tabs[$Job.Slot].IsChecked = $true
+    [void]$Box.Focus()
+    $Box.CaretIndex = $Box.Text.Length
+    $Box.ScrollToEnd()
+}
+$StepMenu = New-Object Windows.Controls.ContextMenu
+foreach ($Job in $Jobs) {
+    $Item = New-Object Windows.Controls.MenuItem
+    $Item.Header = $Job.Name
+    $Item.Tag    = $Job
+    $Item.Add_Click({ $script:Next = $this.Tag; Busy 'Adding the step...' { Add-EditStep $Next } })
+    [void]$StepMenu.Items.Add($Item)
+}
 
-    $Pick.Add_SelectedIndexChanged({
-        if ($Pick.SelectedIndex -lt 1) { return }
-        $Job  = $Jobs[$Pick.SelectedIndex - 1]
-        $Pick.SelectedIndex = 0
-        try {
-            $File = $null
-            $Ans  = @{}
-            if ($Job.Name -eq 'Remove the desktop shortcut') { $Ans.Text = $Boxes.AppName.Text.Trim() }    # usually the same name
-            if ($Job.Pick) {
-                $Ask = New-Object Windows.Forms.OpenFileDialog
-                $Ask.Title  = $Job.Name
-                $Ask.Filter = $Job.Pick
-                if ($Ask.ShowDialog($Win) -ne 'OK') { return }
-                $File = $Ask.FileName
-            }
-            if ($Job.PickFolder) { $File = Select-Folder $Job.Name $Folder; if (-not $File) { return } }
-            if (($Job.Name -like '*every user*' -or $Job.Name -eq 'Copy a config or licence file') -and [IO.File]::ReadAllText($Path) -notmatch 'function Copy-ToFolder') { throw 'This script was made by an older Studio and cannot do that. Press More, then Update to a new version, to move it to the latest script. Then add this step.' }
-            if ($Job.Ask -and -not (Show-Question $Job.Name $Job.Ask $Ans 'Add this step')) { return }
-            $Lines = @(New-Step $Job $Ans $File) -join "`r`n"
-            $Box   = $Boxes[$Job.Slot]
-            $Box.Text = "$($Box.Text.TrimEnd())`r`n$Lines".Trim()
-            $Box.Select($Box.TextLength, 0)
-            $Tabs.SelectedTab = $Tabs.TabPages[$Job.Slot]
-        }
-        catch { [void](Say "$_" 'Warning') }
-    })
+function Find-EditSwitch {    # looks the silent switch up online and puts it in the box
+    $Exe = Join-Path (Join-Path $Folder 'Files') "$($Ed.Boxes.Installer.Text)".Trim()
+    if ($Exe -notlike '*.exe' -or -not (Test-Path -LiteralPath $Exe)) { [void](Say 'This looks up the silent switch of an .exe installer in the Files folder.'); return }
+    $New = Get-OnlineSwitch $Exe $Ed.Boxes.AppName.Text $Ed.Boxes.Version.Text
+    if ($New) { $Ed.Boxes.InstallArgs.Text = $New; Show-Field 'InstallArgs' }
+}
 
-    $SaveAll = {    # returns true if it saved
-        try {
-            $New = @{}
-            foreach ($Name in $Boxes.Keys) {
-                $Box = $Boxes[$Name]
-                if ($Name -in $Slots) { $New[$Name] = $Box.Text; continue }
-                $New[$Name] = switch ($Box.Tag) {
-                    'tick'  { if ($Box.Checked) { '$true' } else { '$false' } }
-                    'list'  { $All = @($Box.Text -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ }); if ($All) { ($All | ForEach-Object { Quote $_ }) -join ',' } else { "''" } }
-                    'text'  { Quote $Box.Text }
-                    'plain' { $Box.Text }
-                    default {
-                        $Num = 0.0
-                        if (-not [double]::TryParse($Box.Text.Trim(), [ref]$Num) -or $Num -lt 0) { throw 'Minutes, deferrals and seconds must be numbers, 0 or more.' }
-                        "$([int]($Num * $(if ($Box.Tag -eq 'minutes') { 60 } else { 1 })))"
-                    }
+function Save-Editor {    # returns true if it saved
+    try {
+        $New = @{}
+        foreach ($Name in $Ed.Boxes.Keys) {
+            $Box = $Ed.Boxes[$Name]
+            if ($Name -in $Slots) { $New[$Name] = $Box.Text; continue }
+            $New[$Name] = switch ($Box.Tag) {
+                'tick'  { if ($Box.IsChecked) { '$true' } else { '$false' } }
+                'list'  { $All = @($Box.Text -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ }); if ($All) { ($All | ForEach-Object { Quote $_ }) -join ',' } else { "''" } }
+                'text'  { Quote $Box.Text }
+                'plain' { $Box.Text }
+                default {
+                    $Num = 0.0
+                    if (-not [double]::TryParse($Box.Text.Trim(), [ref]$Num) -or $Num -lt 0) { throw 'Minutes, deferrals and seconds must be numbers, 0 or more.' }
+                    if ($Num -gt 100000) { throw 'Minutes, deferrals and seconds must be smaller than that.' }
+                    "$([int]($Num * $(if ($Box.Tag -eq 'minutes') { 60 } else { 1 })))"
                 }
             }
-            Assert-Setting $(if ($Boxes.Version.Text.Trim()) { @{ Version = $Boxes.Version.Text; Branch = "$($Boxes.Branch.Text)" } } else { @{ Branch = "$($Boxes.Branch.Text)" } })
-            Write-Script $Path $New
-            Update-Detection $Boxes.AppName.Text.Trim() $Boxes.Version.Text.Trim() "$($Boxes.Branch.Text)".Trim()
-            $true
         }
-        catch { [void](Say "Not saved. $_" 'Warning'); $false }
+        $Try = @{ AppName = $Ed.Boxes.AppName.Text; Branch = "$($Ed.Boxes.Branch.Text)"; RemoveOld = $(if ($Ed.Boxes.RemoveOld.IsChecked) { 'Yes' } else { 'No' }) }
+        if ($Ed.Boxes.Version.Text.Trim()) { $Try.Version = $Ed.Boxes.Version.Text }
+        Assert-Setting $Try
+        Write-Script $Ed.Path $New
+        Update-Detection $Ed.Boxes.AppName.Text.Trim() $Ed.Boxes.Version.Text.Trim() "$($Ed.Boxes.Branch.Text)".Trim()
+        $true
     }
-    $Keep.Add_Click({ if (& $SaveAll) { $Win.DialogResult = 'OK' } })
-    $Raw.Add_Click({
-        $Reply = Say 'Save your changes here before opening the raw script?' 'Question' 'YesNoCancel'
-        if ($Reply -eq 'Cancel') { return }
-        if ($Reply -eq 'Yes' -and -not (& $SaveAll)) { return }
-        Open-RawScript $Path
-        $Win.DialogResult = 'OK'
-    })
-    if ($Win.ShowDialog($Form) -eq 'OK') { $script:Previous = @(Get-Problem); Update-Window }
+    catch { [void](Say "Not saved. $_" 'Warning'); $false }
 }
 
-function Select-Folder($Text, $Start) {
-    $Pick = New-Object Windows.Forms.FolderBrowserDialog
-    $Pick.Description  = $Text
-    $Pick.SelectedPath = if ($Start) { $Start } else { Join-Path $env:USERPROFILE 'Downloads' }
-    if ($Pick.ShowDialog($Form) -eq 'OK') { $Pick.SelectedPath }
+function Close-Editor {    # before anything that would lose what was typed. False = they want to stay in the editor
+    if ($Stop -ne 'Edit' -or -not $Ed -or (Get-EditText) -ceq $Ed.Was) { return $true }
+    $Reply = Say "Save your changes to $($Pack.Script)?`n`nNo throws them away." 'Question' 'YesNoCancel'
+    if ($Reply -eq 'Cancel' -or ($Reply -eq 'Yes' -and -not (Save-Editor))) { return $false }
+    if ($Reply -eq 'Yes') { $script:Previous = @(Get-Problem); Update-Window } else { $script:Ed = $null; Show-View }
+    $true
 }
 
-# ---- More menu: words, what it needs (Pack, Installer or nothing), what it does ----
+# ---- More: words, what it needs (Pack, Installer or nothing), what it does, and its group in the menu ----
 $MoreItems = @(
-    @('Update to a new version...', 'Installer', { $Path = Select-Installer "Pick the new installer for $($Pack.App)"; if ($Path) { Open-Made (Show-NewPackage $Path $true) } }),
+    @('Update to a new version...', 'Installer', { $Path = Select-Installer "Pick the new installer for $($Pack.App)"; if ($Path) { Open-Made (Show-NewPackage $Path $true) } }, ''),
     @('Make a removal package...', '', {
         $Set = @{ AppName = "$($Pack.App)"; Branch = "$($Pack.Set.Branch)"; UninstallArgs = "$($Pack.Set.UninstallArgs)"; CloseApps = ($Pack.Set.CloseApps -join ', '); Developer = Get-Developer }
         $Fields = @('AppName', 'App to remove, as shown in Add or Remove Programs'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version'), @('CloseApps', 'Process to close, such as vlc (commas for more than one)'), @('Developer', 'Developer, for the script header (remembered for next time)')
@@ -2213,29 +2433,20 @@ $MoreItems = @(
             if ($Pack.Remove) { Copy-Custom $New }    # the same package made again, so keep what you changed
             Open-Made $New
         }
-    }),
-    @('-'),
-    @('Test an upgrade in Sandbox...', 'Pack', { Start-Sandbox -Upgrade }),
-    @('Make Install and Uninstall files', 'Pack', { $Made = @(New-RunFile $Folder); Start-Process explorer.exe "/select,`"$($Made[0])`""; [void](Say "Made $(($Made | Split-Path -Leaf) -join ' and ').`n`nDouble-click one to run the script on this PC. It really installs or removes $($Pack.App).") }),
-    @('Extract the installer...', 'Installer', {
-        $Exe = $Pack.Installer.FullName
-        if (Get-SelfExtractor $Exe) { [void](Show-Extract $Exe) } else { [void](Say "$($Pack.Installer.Name) is not a self-extracting archive that Studio knows (7-Zip, WinRAR, WinZip or cabinet), so there is nothing to extract.") }
-    }),
+    }, ''),
     @('Add a transform (.mst)...', 'Msi', {
         $File = Join-Path $Folder $Pack.Script
-        if (-not (Read-Script $File).ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Press More, then Update to a new version, and pick the same .msi to move it to the latest script.' }
-        $Ask = New-Object Windows.Forms.OpenFileDialog
-        $Ask.Title  = "Pick the transform for $($Pack.Installer.Name)"
-        $Ask.Filter = 'Transforms (*.mst)|*.mst'
-        if ($Ask.ShowDialog($Form) -ne 'OK') { return }
-        $To = Join-Path $Pack.Installer.DirectoryName (Split-Path $Ask.FileName -Leaf)
-        if ($Ask.FileName -ne $To) { Copy-Item -LiteralPath $Ask.FileName $To -Force }
+        if (-not (Read-Script $File).ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Use Update to a new version, and pick the same .msi to move it to the latest script.' }
+        $From = Select-File "Pick the transform for $($Pack.Installer.Name)" 'Transforms (*.mst)|*.mst'
+        if (-not $From) { return }
+        $To = Join-Path $Pack.Installer.DirectoryName (Split-Path $From -Leaf)
+        if ($From -ne $To) { Copy-Item -LiteralPath $From $To -Force }
         Write-Script $File @{ Transform = Quote (Split-Path $To -Leaf) }
         Update-Window
-    }),
+    }, 'Transforms'),
     @('Make a transform from the settings', 'Settings', {
         $File = Join-Path $Folder $Pack.Script
-        if (-not (Read-Script $File).ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Press More, then Update to a new version, and pick the same .msi to move it to the latest script.' }
+        if (-not (Read-Script $File).ContainsKey('Transform')) { throw 'This script was made by an older Studio and cannot use a transform. Use Update to a new version, and pick the same .msi to move it to the latest script.' }
         $Was  = "$((Read-Script $File).InstallArgs)"
         $Dir  = $Pack.Installer.DirectoryName
         $Base = if ($Pack.Set.Transform) { Join-Path $Dir $Pack.Set.Transform }
@@ -2246,7 +2457,7 @@ $MoreItems = @(
         Write-Script $File @{ Transform = Quote $Name; InstallArgs = Quote $Left }
         Update-Window
         [void](Say "Made $Name in the Files folder and set the script to apply it.`n`nIt holds: $Was$(if ($Base) { "`nand everything that was in $($Pack.Set.Transform)" })`n`nThose settings were taken out of the install box, because the transform now carries them.")
-    }),
+    }, 'Transforms'),
     @('Make old version remediation...', '', {
         $Set = @{ AppName = "$($Pack.App)"; Version = "$($Pack.Version)"; Branch = "$($Pack.Set.Branch)"; UninstallArgs = "$($Pack.Set.UninstallArgs)"; CloseApps = ($Pack.Set.CloseApps -join ', '); NeedNew = 'Yes'; ReportOnly = 'Yes'; Developer = Get-Developer }
         $Fields = @('AppName', 'App name, as shown in Add or Remove Programs'), @('Version', 'Remove anything older than this version'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version'),
@@ -2258,18 +2469,20 @@ $MoreItems = @(
         $Dir = New-OldRemoval $Set $To
         Start-Process explorer.exe "`"$Dir`""
         [void](Say "Made Detect.ps1, Remediate.ps1 and How to use in Intune.txt.`n`n$(if ($Set.ReportOnly -like 'n*') { 'It WILL remove old versions as soon as you assign it. Start with a pilot group.' } else { 'It starts in report only, so it changes nothing until you say so. The text file has the steps.' })")
-    }),
-    @('Make per-user removal scripts', 'Pack', { $Dir = New-UserRemoval; Start-Process explorer.exe "`"$Dir`""; [void](Say "Made Detect.ps1 and Remediate.ps1 for copies of $($Pack.App) that users installed for themselves.`n`nIn Intune, add them under Remediations and turn on 'Run this script using the logged-on credentials'.") }),
-    @('Check a folder of packages...', '', { $Pick = Select-Folder 'Pick the folder that holds your packages' $Folder; if ($Pick) { Open-Whole $Pick } }),
-    @('-'),
-    @('Copy details for Intune', 'Pack', { [Windows.Forms.Clipboard]::SetText((Get-IntuneText)); [void](Say 'Copied. Paste them into Notepad, or straight into Intune.') }),
+    }, 'Remediations'),
+    @('Make per-user removal scripts', 'Pack', { $Dir = New-UserRemoval; Start-Process explorer.exe "`"$Dir`""; [void](Say "Made Detect.ps1 and Remediate.ps1 for copies of $($Pack.App) that users installed for themselves.`n`nIn Intune, add them under Remediations and turn on 'Run this script using the logged-on credentials'.") }, 'Remediations'),
+    @('Test an upgrade in Sandbox...', 'Pack', { Start-Sandbox -Upgrade }, 'More tools'),
+    @('Make Install and Uninstall files', 'Pack', { $Made = @(New-RunFile $Folder); Start-Process explorer.exe "/select,`"$($Made[0])`""; [void](Say "Made $(($Made | Split-Path -Leaf) -join ' and ').`n`nDouble-click one to run the script on this PC. It really installs or removes $($Pack.App).") }, 'More tools'),
+    @('Extract the installer...', 'Installer', {
+        $Exe = $Pack.Installer.FullName
+        if (Get-SelfExtractor $Exe) { [void](Show-Extract $Exe) } else { [void](Say "$($Pack.Installer.Name) is not a self-extracting archive that Studio knows (7-Zip, WinRAR, WinZip or cabinet), so there is nothing to extract.") }
+    }, 'More tools'),
+    @('Check a folder of packages...', '', { $Pick = Select-Folder 'Pick the folder that holds your packages' $Folder; if ($Pick) { Open-Whole $Pick } }, 'More tools'),
     @('Save this report...', 'Folder', {
-        $Ask = New-Object Windows.Forms.SaveFileDialog
-        $Ask.Filter   = 'Web page (*.html)|*.html'
-        $Ask.FileName = "$(if ($Pack) { Get-PackageName } else { 'Folder' }) check $(Get-Date -Format 'yyyy-MM-dd').html"
-        if ($Ask.ShowDialog($Form) -eq 'OK') { Set-Content -LiteralPath $Ask.FileName $Html -Encoding UTF8; Start-Process $Ask.FileName }
-    }),
-    @('Open the package folder', 'Pack', { Start-Process explorer.exe "`"$Folder`"" })
+        $To = Select-File '' 'Web page (*.html)|*.html' "$(if ($Pack) { Get-PackageName } else { 'Folder' }) check $(Get-Date -Format 'yyyy-MM-dd').html"
+        if ($To) { Set-Content -LiteralPath $To $Html -Encoding UTF8; Start-Process $To }
+    }, 'More tools'),
+    @('Open the package folder', 'Pack', { Start-Process explorer.exe "`"$Folder`"" }, 'More tools')
 )
 
 function Get-TransformNote {    # why there is no transform to make, or nothing if there is one
@@ -2279,68 +2492,409 @@ function Get-TransformNote {    # why there is no transform to make, or nothing 
     if ($Now.Transform) { "already using $($Now.Transform)" } else { 'not needed, no settings in the install box' }
 }
 
+function Test-Need($Kind) {    # can this be used right now?
+    switch ($Kind) { 'Pack' { [bool]$Pack } 'Installer' { [bool]$Pack.Installer } 'Msi' { $Pack.Installer.Extension -eq '.msi' } 'Settings' { [bool]$Pack -and -not (Get-TransformNote) } 'Folder' { [bool]$Folder } default { $true } }
+}
+
 function Open-Whole($Path) {
     if (-not (Find-Package $Path)) { throw 'There are no MERO Deploy packages in that folder.' }
     $script:Whole  = $Path
     $script:Folder = $Path
+    $script:Pack   = $null
     Update-Window
 }
 
-$Menu = New-Object Windows.Forms.ContextMenuStrip
-$Menu.Font = New-Object Drawing.Font('Segoe UI', 10)
-$Menu.ShowImageMargin = $false
-foreach ($One in $MoreItems) {
-    $Item = $Menu.Items.Add($One[0])    # '-' makes a line
-    if ($One.Count -lt 3) { continue }
-    $Item.Tag = $One
-    $Item.Add_Click({ Busy $More 'Working...' $this.Tag[2] })
+# ---- What the middle of the window shows ----
+function X($Text) {    # text made safe to put inside XAML
+    $Safe = [Security.SecurityElement]::Escape(("$Text" -replace '[^\u0009\u000A\u000D\u0020-\uFFFD]')) -replace '\r?\n', '&#10;'
+    if ($Safe -like '{*') { "{}$Safe" } else { $Safe }
 }
-$Menu.Add_Opening({
-    foreach ($Item in $Menu.Items) {
-        $Note = if ($Item.Tag -and $Item.Tag[1] -eq 'Settings' -and $Pack) { Get-TransformNote } elseif (-not $Pack) { 'no package open' }
-        if ($Item.Tag -and $Item.Tag[1] -eq 'Settings') { $Item.Text = $Item.Tag[0] + $(if ($Note -and $Pack) { " ($Note)" }) }    # says why it is grey
-        if ($Item.Tag) { $Item.Enabled = switch ($Item.Tag[1]) { 'Pack' { [bool]$Pack } 'Installer' { [bool]$Pack.Installer } 'Msi' { $Pack.Installer.Extension -eq '.msi' } 'Settings' { -not $Note } 'Folder' { [bool]$Folder } default { $true } } }
+
+function Get-MarkXaml($State) {    # the round tick, triangle or cross beside a line
+    if ($State -eq 'WARN') { return "<Grid Width='18' Height='17' VerticalAlignment='Top' HorizontalAlignment='Left' Margin='0,1,0,0'><Path Data='M9,2 L16.4,15 L1.6,15 Z' Fill='{DynamicResource WT}' Stroke='{DynamicResource WT}' StrokeThickness='2.4' StrokeLineJoin='Round'/><TextBlock Text='!' FontSize='11' FontWeight='Bold' Foreground='{DynamicResource CARD}' HorizontalAlignment='Center' VerticalAlignment='Bottom' Margin='0,0,0,0.5'/></Grid>" }
+    if ($State -eq 'INFO') { return "<TextBlock FontFamily='Segoe MDL2 Assets' Text='&#xE946;' FontSize='15' Foreground='{DynamicResource MUTE}' VerticalAlignment='Top' HorizontalAlignment='Left' Margin='1,2,0,0'/>" }
+    $Mark = @{ PASS = 'E73E', 'OKT'; FAIL = 'E711', 'FT' }[$State]
+    "<Border Width='17' Height='17' CornerRadius='8.5' Background='{DynamicResource $($Mark[1])}' VerticalAlignment='Top' HorizontalAlignment='Left' Margin='0,1,0,0'><TextBlock FontFamily='Segoe MDL2 Assets' Text='&#x$($Mark[0]);' FontSize='9' FontWeight='Bold' Foreground='{DynamicResource CARD}' HorizontalAlignment='Center' VerticalAlignment='Center'/></Border>"
+}
+
+function Get-ButtonXaml($Do, $Text, $Icon, $Style = 'Small', [bool]$Can = $true) { "<Button Style='{DynamicResource $Style}' Uid='$Do' Content='$(X $Text)'$(if ($Icon) { " Tag='&#x$Icon;'" }) IsEnabled='$Can' HorizontalAlignment='Left' Margin='0,11,8,2'/>" }
+
+function Get-RowXaml($State, $Text, $Fix, $Buttons, $Link, [switch]$First) {    # one line of a card: a mark, the words, how to fix it, and what to press
+    $Words = if ($Link) { "<Button Style='{DynamicResource Link}' Uid='$Link' FontSize='14.5' FontWeight='SemiBold' Foreground='{DynamicResource TEXT}' Content='$(X $Text)'/>" }
+             else       { "<TextBox Style='{DynamicResource Read}' Text='$(X $Text)' FontSize='14.5' FontWeight='SemiBold'/>" }
+    $How   = foreach ($One in @($Fix) | Where-Object { $_ }) { "<TextBox Style='{DynamicResource Read}' Text='$(X $One)' Foreground='{DynamicResource MUTE}' Margin='0,3,0,0'/>" }
+    $Icon  = if ($State -match '^[0-9A-F]{4}$') { "<TextBlock FontFamily='Segoe MDL2 Assets' Text='&#x$State;' FontSize='16' Foreground='{DynamicResource MUTE}' VerticalAlignment='Top' Margin='0,2,0,0'/>" } else { Get-MarkXaml $State }
+    "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,$([int](-not $First)),0,0' Padding='20,16,20,16'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='36'/><ColumnDefinition/></Grid.ColumnDefinitions>$Icon" +
+    "<StackPanel Grid.Column='1'>$Words$($How -join '')$(if ($Buttons) { "<WrapPanel>$($Buttons -join '')</WrapPanel>" })</StackPanel></Grid></Border>"
+}
+
+function Get-CardXaml($Lines) { "<Border Background='{DynamicResource CARD}' BorderBrush='{DynamicResource LINE}' BorderThickness='1' CornerRadius='8' Margin='0,18,0,0'><StackPanel>$($Lines -join '')</StackPanel></Border>" }
+function Get-HeadXaml($Title, $Text) { "<TextBlock Text='$(X $Title)' FontSize='25' FontWeight='SemiBold' TextWrapping='Wrap'/><TextBlock Text='$(X $Text)' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,3,0,0'/>" }
+function Get-PairXaml($Left, $Right) { "<Grid><Grid.ColumnDefinitions><ColumnDefinition Width='1.55*'/><ColumnDefinition Width='44'/><ColumnDefinition/></Grid.ColumnDefinitions><StackPanel>$Left</StackPanel><StackPanel Grid.Column='2'>$Right</StackPanel></Grid>" }
+
+function Get-ListXaml($Title, $Some, $Margin) {    # a heading and plain lines under it
+    $Num = 0
+    "<TextBlock Text='$(X $Title)' FontSize='15' FontWeight='SemiBold' Margin='$Margin'/>" + (@(foreach ($Row in $Some) {
+        "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,$([int]($Num -gt 0)),0,0' Padding='0,8,0,8'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='30'/><ColumnDefinition/></Grid.ColumnDefinitions>$(Get-MarkXaml $Row.State)<StackPanel Grid.Column='1'><TextBox Style='{DynamicResource Read}' Text='$(X $Row.Text)'/>$(foreach ($One in @($Row.Fix) | Where-Object { $_ }) { "<TextBox Style='{DynamicResource Read}' Text='$(X $One)' Foreground='{DynamicResource MUTE}' FontSize='12.5'/>" })</StackPanel></Grid></Border>"
+        $Num++
+    }) -join '')
+}
+
+function ConvertTo-Panel($Xaml, $Margin) { [Windows.Markup.XamlReader]::Parse("<StackPanel xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Margin='$Margin'>$Xaml</StackPanel>") }
+
+function Get-Many($Num, $One, $Many) { "$Num $(if ($Num -eq 1) { $One } else { $Many })" }
+
+function Get-CheckXaml($N) {    # the checks of one package, what to look at first on the left
+    $Next = if     ($N.FAIL) { 'Fix what is marked below, then check again.' }
+            elseif ($N.WARN) { "Look at $(if ($N.WARN -eq 1) { 'the thing' } else { "the $($N.WARN) things" }) below, then test in Sandbox." }
+            else             { 'Test it in Sandbox, then wrap it.' }
+    $Top  = @($Rows | Where-Object { $_.State -eq 'FAIL' }) + @($Rows | Where-Object { $_.State -eq 'WARN' })
+    $Left = Get-HeadXaml $Verdict "$Next Nothing has been installed on this PC."
+    if ($Top) {
+        $Hash = @($Rows | Where-Object { $_.Text -match '^SHA-256 [0-9a-f]{64}' }).Count
+        $Left += Get-CardXaml $(foreach ($Row in $Top) {
+            $Name = if ($Pack) { [regex]::Matches($Row.Text, '\$([A-Za-z]\w*)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 1 }    # it names a setting, so the editor is where to change it
+            $Press = @($(if ($Name) { Get-ButtonXaml "edit:$Name" 'Fix in editor' 'E70F' }), $(if ($Hash -and $Row.Fix -like '*SHA-256 below*') { Get-ButtonXaml 'sha' 'Copy SHA-256' 'E8C8' })) | Where-Object { $_ }
+            Get-RowXaml $Row.State $Row.Text $Row.Fix $Press -First:($Row -eq $Top[0])
+        })
+    }
+    $Info = @($Rows | Where-Object { $_.State -eq 'INFO' })
+    if ($Info) { $Left += Get-ListXaml 'Good to know' $Info '0,26,0,4' }
+    if (-not $N.PASS) { return $Left }
+    Get-PairXaml $Left (Get-ListXaml "$(Get-Many $N.PASS 'check' 'checks') passed" @($Rows | Where-Object { $_.State -eq 'PASS' }) '0,7,0,4')
+}
+
+function Get-StopText { if ($Fails) { "$(Get-Many $Fails 'thing needs' 'things need') fixing first. Look at Check package." } }
+
+function Get-TestXaml {
+    $App = "$("$($Pack.App)".TrimEnd(' -')) $($Pack.Version)".Trim()
+    $Can = -not $Fails
+    if ($Pack.Remove) {
+        (Get-HeadXaml 'Test in Sandbox' "Puts $App on and takes it off again, in a throwaway copy of Windows. Your PC is not touched.") +
+        (Get-CardXaml @((Get-RowXaml 'E768' 'Install the app, then remove it' "Pick an installer for the app. The Sandbox puts it on, then runs your removal package. The results show in the Sandbox window." (Get-ButtonXaml 'upgrade' 'Pick an installer' '' 'Main' $Can) -First)))
+    }
+    else {
+        (Get-HeadXaml 'Test in Sandbox' "Installs and uninstalls $App in a throwaway copy of Windows. Your PC is not touched.") +
+        (Get-CardXaml @(
+            (Get-RowXaml 'E768' 'Install, check, uninstall, check' 'Uses the same detection script as Intune. The results show in the Sandbox window.' (Get-ButtonXaml 'test' 'Start the test' '' 'Main' $Can) -First),
+            (Get-RowXaml 'E72C' 'Test an upgrade' 'Puts an older version on first, then your package over it.' (Get-ButtonXaml 'upgrade' 'Pick an older installer' '' 'Line' $Can))))
+    }
+    "<TextBlock Text='It does not test the warning window, deferrals or running as System, so check those on a pilot PC.' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,18,0,0'/>"
+}
+
+function Get-WrapXaml {
+    $Made = if (-not $Wrapped) { 'The file you upload to Intune.' } elseif ($Wrapped.Old) { "Made $($Wrapped.When), but the package has changed since. Wrap it again." } else { "Made $($Wrapped.When). This is the file you upload to Intune." }
+    $Mark = if (-not $Wrapped) { 'E7B8' } elseif ($Wrapped.Old) { 'WARN' } else { 'PASS' }
+    (Get-HeadXaml 'Wrap for Intune' "Makes the file to upload with Microsoft's own tool, and two notes to go with it. Your package is not changed.") +
+    (Get-CardXaml @(
+        (Get-RowXaml $Mark "$(Get-PackageName).intunewin" $Made -First),
+        (Get-RowXaml 'E8A5' 'Check report.html' 'What was checked, and what was found.'),
+        (Get-RowXaml 'E8A5' 'Intune details.txt' 'The settings to type into Intune.'))) +
+    "<TextBlock Text='$(X "They go in $(Get-OutputFolder)")' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,18,0,0'/>"
+}
+
+function Get-IntuneXaml {    # the settings to type into Intune, each with a copy button
+    $Num = 0
+    (Get-HeadXaml 'Add to Intune' 'Add a Windows app (Win32) and upload the .intunewin file, then copy these into it.') + "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,0,0,1' Margin='0,18,0,0'><StackPanel>" + (@(foreach ($Item in $Intune) {
+        "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,1,0,0' Padding='0,10,0,10' MinHeight='46'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='190'/><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions><TextBlock Text='$(X $Item.Name)' FontWeight='SemiBold' VerticalAlignment='Center'/>" +
+        "<TextBox Grid.Column='1' Style='{DynamicResource Read}' Text='$(X $Item.Value)' VerticalAlignment='Center'$(if ($Item.Name -like '*command') { " FontFamily='Consolas' FontSize='13'" })/><Button Grid.Column='2' Style='{DynamicResource Icon}' Uid='copy:$Num' Content='&#xE8C8;' ToolTip='Copy' AutomationProperties.Name='$(X "Copy $($Item.Name)")' VerticalAlignment='Center' Margin='14,0,0,0'/></Grid></Border>"
+        $Num++
+    }) -join '') + '</StackPanel></Border>'
+}
+
+function Get-WholeXaml {    # every package in a folder, the ones to fix first
+    $Out = Get-HeadXaml $Verdict 'Studio checked every package in this folder. Nothing has been installed. Press a name to open that package.'
+    foreach ($Part in @('Fix these', 'FAIL', { $_.Fails }), @('Look at these', 'WARN', { -not $_.Fails -and $_.Warns }), @('Ready to wrap', 'PASS', { -not $_.Fails -and -not $_.Warns })) {
+        $Some = @($Found | Where-Object $Part[2])
+        if (-not $Some) { continue }
+        $Out += "<TextBlock Text='$($Part[0]) ($($Some.Count))' FontSize='15' FontWeight='SemiBold' Margin='0,24,0,-8'/>" + (Get-CardXaml $(foreach ($One in $Some) {
+            $Why = @($(if ($One.First) { "$($One.First)$(if ($One.Fails + $One.Warns -gt 1) { " (and $($One.Fails + $One.Warns - 1) more)" })" }),
+                     $(if ($One.Old) { 'Made with an older script. It lacks the latest safety fixes. Use Update to a new version before you use it again.' }))
+            Get-RowXaml $Part[1] $One.Name $Why -Link "pack:$([array]::IndexOf($Found, $One))" -First:($One -eq $Some[0])
+        }))
+    }
+    $Out
+}
+
+function Get-WelcomeXaml {
+    $Free = foreach ($One in $MoreItems | Where-Object { -not $_[1] }) { "<Button Style='{DynamicResource Link}' Uid='more:$([array]::IndexOf($MoreItems, $One))' Content='$(X $One[0].TrimEnd('.'))' FontWeight='SemiBold' Foreground='{DynamicResource TEXT}' Margin='0,11,0,0'/>" }
+    Get-PairXaml ((Get-HeadXaml 'Start with an installer' 'Studio takes it through the five steps above, from installer to Intune.') + (Get-CardXaml @(
+        (Get-RowXaml 'E710' 'Make a new package' 'Pick an .exe or .msi. Studio makes the folders, script, detection and settings for you, all named to one standard.' (Get-ButtonXaml 'new' 'New package' '' 'Main') -First),
+        (Get-RowXaml 'E8B7' 'Open a package' 'One you already have, or a folder that holds several. Studio checks it.' (Get-ButtonXaml 'open' 'Open package' '' 'Line'))))) `
+        "<TextBlock Text='No package needed' FontSize='15' FontWeight='SemiBold' Margin='0,7,0,0'/>$($Free -join '')"
+}
+
+function Set-Foot($Buttons, [switch]$Quiet) {    # the buttons at the bottom: what it does, words, icon, and whether it can be pressed. The last one is the main one, unless the page has its own
+    $UI.Foot.Children.Clear()
+    foreach ($One in $Buttons) {
+        $New = New-Object Windows.Controls.Button
+        $New.Uid     = $One[0]
+        $New.Content = $One[1]
+        if ($One[2]) { $New.Tag = [string][char]$One[2] }
+        $New.Style     = $UI.Window.FindResource($(if (-not $Quiet -and [object]::ReferenceEquals($One, $Buttons[-1])) { 'Main' } else { 'Line' }))
+        $New.IsEnabled = $One.Count -lt 4 -or [bool]$One[3]
+        $New.Margin    = '8,0,0,0'
+        [void]$UI.Foot.Children.Add($New)
+    }
+}
+
+function Get-Wrapped {    # when this package was last wrapped, and whether it has changed since. Nothing if it never was
+    if (-not $Pack) { return }
+    $File = Get-Item -LiteralPath (Join-Path (Get-OutputFolder) "$(Get-PackageName).intunewin") -ErrorAction SilentlyContinue
+    if (-not $File) { return }
+    $New = @(Get-PackageFile | Where-Object { $_.LastWriteTime -gt $File.LastWriteTime -or $_.CreationTime -gt $File.LastWriteTime }).Count
+    @{ File = $File.FullName; When = $File.LastWriteTime.ToString('d MMM, HH:mm'); Old = [bool]$New }
+}
+
+function Get-RawScript {    # the script to open by hand: the one that was read, or the only one there if it could not be
+    if ($Pack) { return Join-Path $Folder $Pack.Script }
+    $All = @(Get-ChildItem -LiteralPath $Folder -Filter 'MERO-Deploy-*.ps1' -File -ErrorAction SilentlyContinue)
+    if ($All.Count -eq 1) { $All[0].FullName }
+}
+
+function Show-View {    # draws what Studio knows now. It checks nothing
+    $Mode = if (-not $Folder) { 'Welcome' } elseif ($Whole) { 'Whole' } else { 'Pack' }
+    if ($Mode -ne 'Pack' -or -not $Pack) { $script:Stop = 'Check' }
+    if ($Stop -eq 'Edit' -and -not $Ed) { try { New-Editor } catch { $script:Ed = $null; $script:Stop = 'Check'; $Bad = "The settings in this script could not be read. $_" } }
+    $N = @{}
+    foreach ($State in 'FAIL', 'WARN', 'PASS') { $N[$State] = if ($Mode -eq 'Pack') { @($Rows | Where-Object { $_.State -eq $State }).Count } else { 0 } }
+
+    $Name = if ($Mode -ne 'Pack') { '' } elseif ((Split-Path $Folder -Leaf) -eq 'Package') { Split-Path (Split-Path $Folder) -Leaf } else { Split-Path $Folder -Leaf }    # what to call it if the script could not be read
+    $UI.Window.Title = switch ($Mode) { 'Welcome' { 'MERO Deploy Studio' } 'Whole' { 'Folder check - MERO Deploy Studio' } default { "$(if ($Pack) { Get-PackageName } else { $Name }) - MERO Deploy Studio" } }
+    $UI.Title.Text   = switch ($Mode) { 'Welcome' { 'MERO Deploy Studio' } 'Whole' { 'Folder check' } default { if ($Pack) { "$("$($Pack.App)".TrimEnd(' -')) $($Pack.Version)".Trim() } else { $Name } } }
+    $UI.Path.Text    = switch ($Mode) { 'Welcome' { '' } 'Whole' { $Whole } default { $Folder } }
+    foreach ($One in $UI.Title, $UI.Path) { $One.ToolTip = if ($One.Text) { $One.Text } }
+
+    # The route
+    $UI.Route.Visibility = if ($Mode -eq 'Whole') { 'Collapsed' } else { 'Visible' }
+    $UI.SubEdit.Text   = 'Settings and your own steps'
+    $UI.SubCheck.Text  = if ($Mode -ne 'Pack') { 'More than 50 kinds of problem' } elseif ($N.FAIL) { "$($N.FAIL) to fix$(if ($N.WARN) { ", $($N.WARN) to review" })" } elseif ($N.WARN) { "$($N.WARN) to review, $($N.PASS) passed" } else { "All $($N.PASS) passed" }
+    $UI.SubTest.Text   = 'In a throwaway Windows'
+    $UI.SubWrap.Text   = if (-not $Wrapped) { 'Makes the .intunewin file' } elseif ($Wrapped.Old) { 'Changed since you wrapped it' } else { "Made $($Wrapped.When)" }
+    $UI.SubIntune.Text = if ($Mode -eq 'Pack' -and $Intune.Count) { "$($Intune.Count) settings to copy" } else { 'The settings to copy' }
+    foreach ($One in $Stops) {
+        $Name = $One[0]
+        $On   = $Mode -eq 'Pack' -and $Stop -eq $Name
+        $Tone = if ($Mode -ne 'Pack') { } elseif ($Name -eq 'Check') { if ($N.FAIL) { 'E711', '#FF8A80' } elseif ($N.WARN) { 'E7BA', '#FFC83D' } else { 'E73E', '#5ED39B' } }
+                elseif ($Name -eq 'Wrap' -and $Wrapped) { if ($Wrapped.Old) { 'E7BA', '#FFC83D' } else { 'E73E', '#5ED39B' } }
+        $Node = $UI["Node$Name"]
+        $UI["Glyph$Name"].Text = [string][char][Convert]::ToInt32($(if ($Tone) { $Tone[0] } else { $One[2] }), 16)
+        if ($Tone) {
+            $Fill = (New-Object Windows.Media.BrushConverter).ConvertFromString($Tone[1])
+            $Node.Background = $Node.BorderBrush = $Fill
+            $UI["Glyph$Name"].Foreground = [Windows.Media.Brushes]::Black
+        }
+        else {
+            $Node.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, $(if ($On) { 'ON' } else { 'HEAD' }))
+            $Node.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, $(if ($On) { 'ON' } else { 'RAIL' }))
+            $UI["Glyph$Name"].Foreground = [Windows.Media.Brushes]::White
+        }
+        $Button = $UI["Stop$Name"]
+        $Button.Tag = if ($On) { 'on' } else { '' }
+        $Button.IsEnabled = $Mode -eq 'Pack' -and ([bool]$Pack -or $Name -eq 'Check')
+        [Windows.Automation.AutomationProperties]::SetName($Button, "$($One[1]). $($UI["Sub$Name"].Text)$(if ($On) { ', open now' })")
+    }
+
+    # The page
+    $Edit = $Mode -eq 'Pack' -and $Stop -eq 'Edit'
+    $UI.Editor.Visibility = if ($Edit) { 'Visible' } else { 'Collapsed' }
+    $UI.Body.Visibility   = if ($Edit) { 'Collapsed' } else { 'Visible' }
+    if (-not $Edit) {
+        $script:Ed = $null
+        $UI.Body.Content = ConvertTo-Panel $(switch ($(if ($Mode -eq 'Pack') { $Stop } else { $Mode })) { 'Welcome' { Get-WelcomeXaml } 'Whole' { Get-WholeXaml } 'Check' { Get-CheckXaml $N } 'Test' { -join (Get-TestXaml) } 'Wrap' { Get-WrapXaml } 'Intune' { Get-IntuneXaml } }) '36,24,26,26'
+        $UI.Body.ScrollToTop()
+    }
+
+    # The bottom line
+    $Ready = $Pack -and -not $Fails    # no wrapping while there is something to fix
+    if     ($Mode -eq 'Welcome') { $script:Hint = "$About. Nothing is installed on this PC"; Set-Foot @() }
+    elseif ($Mode -eq 'Whole')   { $script:Hint = "Checked at $CheckedAt"; Set-Foot @(@('more:save', 'Save this report', 0xE74E), @('check', 'Check again', 0xE72C)) }
+    else {
+        switch ($Stop) {
+            'Edit'   { $script:Hint = 'Nothing changes until you save'
+                       Set-Foot @(@('step', 'Add a common step', 0xE710), @('seek', 'Look up switch', 0xE721), @('raw', 'Open raw .ps1', 0xE943), @('save', 'Save and check')) }
+            'Check'  { $script:Hint = $Line
+                       if ($Ready) { Set-Foot @(@('check', 'Check again', 0xE72C), @('go:Test', 'Next: test in Sandbox', 0xE72A)) } elseif (-not $Pack -and (Get-RawScript)) { Set-Foot @(@('raw', 'Open raw .ps1', 0xE943), @('check', 'Check again', 0xE72C)) } else { Set-Foot @(, @('check', 'Check again', 0xE72C)) } }
+            'Test'   { $script:Hint = if ($Fails) { Get-StopText } else { 'Needs Windows Pro or Enterprise' }
+                       if ($Fails) { Set-Foot @(, @('go:Check', 'Look at the checks')) } else { Set-Foot @(@('go:Check', 'Back to the checks'), @('go:Wrap', 'Next: wrap', 0xE72A)) -Quiet } }
+            'Wrap'   { $script:Hint = if ($Fails) { Get-StopText } elseif ($N.WARN) { "$(Get-Many $N.WARN 'thing is' 'things are') still to review" } else { 'Every check has passed' }
+                       if ($Fails) { Set-Foot @(, @('go:Check', 'Look at the checks')) }
+                       elseif ($Wrapped -and -not $Wrapped.Old) { Set-Foot @(@('wrap', 'Wrap again', 0xE7B8), @('go:Intune', 'Next: add to Intune', 0xE72A)) }
+                       else { Set-Foot @(@('go:Check', 'Look at the checks'), @('wrap', 'Wrap for Intune', 0xE7B8)) } }
+            'Intune' { $script:Hint = if (-not $Wrapped) { 'There is no .intunewin file yet. Wrap it first' } elseif ($Wrapped.Old) { 'The package has changed since you wrapped it' } else { "$(Split-Path $Wrapped.File -Leaf) is ready to upload" }
+                       Set-Foot @(@('recipe', 'Recipe', 0xE8A5), @('output', 'Open the Output folder', 0xE8B7, [bool]$Wrapped), @('copyall', 'Copy all', 0xE8C8)) }
+        }
+    }
+    $UI.Status.Text = $Hint
+    if ($Bad) { [void](Say $Bad 'Warning') }
+}
+
+function Update-Window {    # checks again and draws the result
+    [Windows.Input.Mouse]::OverrideCursor = [Windows.Input.Cursors]::Wait
+    try {
+        $script:Ed = $null
+        if ($Folder) { if ($Whole) { Test-AllPackage $Whole } else { Test-Package } }
+        $script:CheckedAt = Get-Date -Format 'HH:mm:ss'
+        $script:Line      = if ($Note) { $Note } elseif ($Fresh) { 'Your package has been made and checked' } else { "Checked at $CheckedAt" }
+        $script:Fresh     = $false
+        $script:Wrapped   = if (-not $Whole) { Get-Wrapped }
+        Show-View
+    }
+    finally { [Windows.Input.Mouse]::OverrideCursor = $null }
+}
+
+function Open-Stop($Name) {    # goes to one of the five stops
+    if (-not $UI["Stop$Name"].IsEnabled -or -not (Close-Editor)) { return }
+    if ($Name -ne 'Edit' -or $Stop -ne 'Edit') { $script:Stop = $Name; Show-View }
+    [void]$UI["Stop$Name"].Focus()
+}
+
+function Busy($Text, $Job) {    # runs a job with the window held still, and shows what went wrong if it fails
+    $Was = $UI.Root.IsEnabled -and $UI.Root.IsHitTestVisible
+    $script:Hint = $UI.Status.Text
+    $UI.Status.Text = $Text
+    $UI.Root.IsHitTestVisible = $false
+    $UI.Window.Cursor = [Windows.Input.Cursors]::Wait
+    Wait-Window
+    try     { & $Job }
+    catch   { [void](Say "$_" 'Warning') }
+    finally { $UI.Status.Text = $Hint; $UI.Root.IsHitTestVisible = $Was; $UI.Window.Cursor = $null }
+}
+
+function Set-Theme {    # the light or dark button shows what you would get
+    $UI.Theme.Tag     = [string][char]$(if ($Look -eq 'dark') { 0xE706 } else { 0xE708 })
+    $UI.Theme.ToolTip = if ($Look -eq 'dark') { 'Light mode' } else { 'Dark mode' }
+    [Windows.Automation.AutomationProperties]::SetName($UI.Theme, $UI.Theme.ToolTip)
+}
+
+function Set-Look($Name) {    # light or dark, and remember it
+    $script:Look = $Name
+    $Paint = New-Object Windows.Media.BrushConverter
+    foreach ($Key in $Looks[$Name].Keys) { $UI.Window.Resources[$Key] = $Paint.ConvertFromString($Looks[$Name][$Key]) }
+    Set-Theme
+    Set-TitleBar $UI.Window
+    try { @{ Look = $Name } | ConvertTo-Json | Set-Content -LiteralPath $LookFile -Encoding UTF8 -ErrorAction Stop } catch { }
+}
+
+# ---- The main window ----
+$About = "Studio $(if ((Get-Content -LiteralPath $PSCommandPath -TotalCount 60) -join "`n" -match '(?m)^\s+Version:\s+([\d.]+)') { $Matches[1] })"
+$Stop  = 'Check'    # the stop that is open: Edit, Check, Test, Wrap or Intune
+$Hint  = ''         # what the bottom line goes back to after a job
+$Wrapped = $null
+$UI    = New-Window $MainXaml
+[void]$Open.Add($UI.Window)
+$UI.Window.Width  = [Math]::Min(1280, [Windows.SystemParameters]::WorkArea.Width - 20)
+$UI.Window.Height = [Math]::Min(840, [Windows.SystemParameters]::WorkArea.Height - 20)
+Set-Theme
+$UI.Window.Dispatcher.Add_UnhandledException({ $_.Handled = $true; try { [void](Say "$($_.Exception.Message)" 'Warning') } catch { } })    # or one slip would close the window
+
+$MoreMenu = New-Object Windows.Controls.ContextMenu
+foreach ($Place in '', 'Transforms', 'Remediations', 'More tools') {
+    foreach ($One in $MoreItems | Where-Object { $_[3] -eq $Place }) {
+        $Item = New-Object Windows.Controls.MenuItem
+        $Item.Header = $One[0]
+        $Item.Tag    = $One
+        $Item.Add_Click({ Start-More $this.Tag })
+        [void]$MoreMenu.Items.Add($Item)
+    }
+    if ($Place -ne 'More tools') { $Cut = New-Object Windows.Controls.Separator; $Cut.Style = $UI.Window.FindResource('Cut'); [void]$MoreMenu.Items.Add($Cut) }
+}
+$MoreMenu.Add_Opened({
+    foreach ($Item in $this.Items | Where-Object { $_.Tag }) {
+        $Item.IsEnabled = [bool](Test-Need $Item.Tag[1])
+        if ($Item.Tag[1] -eq 'Settings') { $Why = if ($Pack) { Get-TransformNote }; $Item.Header = $Item.Tag[0] + $(if ($Why) { " ($Why)" }) }    # says why it is grey
     }
 })
+foreach ($Menu in $MoreMenu, $StepMenu) { $Menu.Style = $UI.Window.FindResource([Windows.Controls.ContextMenu]) }
+foreach ($Item in @($MoreMenu.Items) + @($StepMenu.Items) | Where-Object { $_.Tag }) { $Item.Style = $UI.Window.FindResource([Windows.Controls.MenuItem]) }
 
-# ---- Buttons, right to left ----
-$More = New-Button 'More' { $Menu.Show($More, (New-Object Drawing.Point 0, 0), 'AboveRight') }
-$Recipe = New-Button 'Recipe' {
-    Busy $Recipe 'Writing...' {
-        $Ans = Get-RecipeAnswer
-        $Fields = @('Company', 'Company'), @('PreparedBy', 'Prepared by'), @('Vendor', 'Vendor'), @('Arch', 'Architecture'), @('Owner', 'App owner'), @('Licence', 'Licence'),
-                  @('Needs', 'Anything it needs installed first'), @('Notes', 'Known quirks and how they were handled', 80)
-        if (Show-Question "Recipe - $($Pack.Name)" $Fields $Ans 'Make the recipe' -Logo) { Start-Process (New-Recipe $Ans) }
-    }
+function Show-Menu($Menu, $Button, $Place) { $Menu.PlacementTarget = $Button; $Menu.Placement = $Place; $Menu.IsOpen = $true }
+
+function Start-More($Item) {    # one of the tools under More
+    if (-not $UI.Root.IsHitTestVisible -or -not (Test-Need $Item[1]) -or -not (Close-Editor)) { return }
+    Busy 'Working...' $Item[2]
 }
-$Wrap = New-Button 'Wrap for Intune' {
+
+function Start-Check { if ($UI.Root.IsHitTestVisible -and $Folder -and (Close-Editor)) { if (-not $Whole) { $script:Previous = @(Get-Problem) }; $script:Stop = 'Check'; Busy 'Checking...' { Update-Window } } }
+
+function Start-Wrap {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'IntuneWinAppUtil.exe')) -and
         (Say "Wrapping needs Microsoft's Win32 Content Prep Tool, which is not here yet.`n`nDownload it from Microsoft's GitHub and keep it beside Studio?" 'Question' 'YesNo') -ne 'Yes') { return }
-    Busy $Wrap 'Wrapping...' {
+    Busy 'Wrapping...' {
         Test-Package                       # check again, in case something changed
-        if ($Fails) { Update-Window; throw 'Something has changed and there is now a problem to fix.' }
-        $File = New-IntunePackage
-        Start-Process explorer.exe "/select,`"$File`""
-        [void](Say "Done. $(Split-Path $File -Leaf) is ready to upload.`n`nThe check report and Intune details are in the same folder.")
-    }
-} $true
-$Sandbox = New-Button 'Test in Sandbox' { Busy $Sandbox 'Opening...' { Start-Sandbox -Upgrade:([bool]$Pack.Remove) } }
-$Again = New-Button 'Check package' { if (-not $Whole) { $script:Previous = @(Get-Problem) }; Busy $Again 'Checking...' { Update-Window } }
-$Edit  = New-Button 'Edit script' { Busy $Edit 'Editing...' { Show-Editor } }
-$Open  = New-Button 'Open package' {
-    Busy $Open 'Opening...' {
-        $Pick = Select-Folder 'Pick a package folder, or a folder that holds several' $Folder
-        if (-not $Pick) { return }
-        $All = @(Find-Package $Pick)
-        if ($All.Count -gt 1) { Open-Whole $Pick } else { Set-PackageFolder $(if ($All.Count -eq 1) { $All[0] } else { $Pick }); Update-Window }
-    }
-}
-$New   = New-Button 'New package' {
-    Busy $New 'Creating...' {
-        $Path = Select-Installer 'Pick the installer'
-        if ($Path) { Open-Made (Show-NewPackage $Path) }
+        if ($Fails) { $script:Stop = 'Check'; Update-Window; throw 'Something has changed and there is now a problem to fix.' }
+        [void](New-IntunePackage)
+        $script:Wrapped = Get-Wrapped
+        $script:Stop    = 'Intune'
+        Show-View
     }
 }
 
-$Form.Add_Shown({ $Form.Refresh(); Update-Window })
-[void]$Form.ShowDialog()
+function Copy-Text($Text, $Name) { try { [Windows.Clipboard]::SetText("$Text"); $UI.Status.Text = "Copied: $Name" } catch { [void](Say "Windows would not let Studio copy that. $_" 'Warning') } }
+
+function Invoke-Press($Do, $Button) {    # every button in the page and along the bottom
+    if (-not $UI.Root.IsHitTestVisible) { return }    # a job is running, and a key press can still reach a button
+    switch -regex ($Do) {
+        '^go:(\w+)$'    { Open-Stop $Matches[1]; break }
+        '^edit:(\w+)$'  { $Name = $Matches[1]; Open-Stop 'Edit'; Show-Field $Name; break }
+        '^pack:(\d+)$'  { $script:Next = [int]$Matches[1]; Busy 'Opening...' { Set-PackageFolder $Found[$Next].Folder; $script:Stop = 'Check'; Update-Window }; break }
+        '^more:(\d+)$'  { Start-More $MoreItems[[int]$Matches[1]]; break }
+        '^more:save$'   { Start-More @($MoreItems | Where-Object { $_[0] -like 'Save this report*' })[0]; break }
+        '^copy:(\d+)$'  { $Item = $Intune[[int]$Matches[1]]; Copy-Text $Item.Value $Item.Name; break }
+        '^copyall$'     { Copy-Text (Get-IntuneText) 'all the Intune settings'; break }
+        '^sha$'         { $Hash = @($Rows | Where-Object { $_.Text -match '^SHA-256 [0-9a-f]{64}' })[0].Text; Copy-Text $Hash.Substring(8, 64) 'the SHA-256'; break }
+        '^check$'       { Start-Check; break }
+        '^new$'         {
+            if (-not (Close-Editor)) { return }
+            Busy 'Creating...' { $Path = Select-Installer 'Pick the installer'; if ($Path) { Open-Made (Show-NewPackage $Path) 'Edit' } }    # a new package opens on Edit script, to review what Studio suggested
+            break
+        }
+        '^open$'        {
+            if (-not (Close-Editor)) { return }
+            Busy 'Opening...' {
+                $Pick = Select-Folder 'Pick a package folder, or a folder that holds several' $Folder
+                if ($Pick) { Open-Folder $Pick }
+            }
+            break
+        }
+        '^test$'        { Busy 'Opening...' { Start-Sandbox }; break }
+        '^upgrade$'     { Busy 'Opening...' { Start-Sandbox -Upgrade }; break }
+        '^wrap$'        { Start-Wrap; break }
+        '^output$'      { Start-Process explorer.exe "/select,`"$($Wrapped.File)`""; break }
+        '^recipe$'      {
+            Busy 'Writing...' {
+                $Ans = Get-RecipeAnswer
+                $Fields = @('Company', 'Company'), @('PreparedBy', 'Prepared by'), @('Vendor', 'Vendor'), @('Arch', 'Architecture'), @('Owner', 'App owner'), @('Licence', 'Licence'),
+                          @('Needs', 'Anything it needs installed first'), @('Notes', 'Known quirks and how they were handled', 80)
+                if (Show-Question "Recipe - $($Pack.Name)" $Fields $Ans 'Make the recipe' -Logo) { Start-Process (New-Recipe $Ans) }
+            }
+            break
+        }
+        '^step$'        { Show-Menu $StepMenu $Button 'Top'; break }
+        '^seek$'        { Busy 'Looking it up...' { Find-EditSwitch }; break }
+        '^raw$'         { if (Close-Editor) { Open-RawScript (Get-RawScript); $script:Stop = 'Check'; Show-View; $script:Hint = $UI.Status.Text = 'When you have saved the raw script, press Check again' }; break }
+        '^save$'        { if (Save-Editor) { $script:Previous = @(Get-Problem); $script:Stop = 'Check'; Busy 'Checking...' { Update-Window } }; break }
+    }
+}
+
+function Open-Folder($Pick) {    # one package, or a folder of them
+    $All = @(Find-Package $Pick)
+    if ($All.Count -gt 1) { Open-Whole $Pick } else { Set-PackageFolder $(if ($All.Count -eq 1) { $All[0] } else { $Pick }); $script:Stop = 'Check'; Update-Window }
+}
+
+$OnPress = [Windows.RoutedEventHandler]{ param($From, $Click) if ($Click.OriginalSource.Uid) { Invoke-Press $Click.OriginalSource.Uid $Click.OriginalSource } }
+foreach ($Area in $UI.Route, $UI.Body, $UI.Foot) { $Area.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, $OnPress) }
+$UI.New.Add_Click({ Invoke-Press 'new' })
+$UI.Open.Add_Click({ Invoke-Press 'open' })
+$UI.More.Add_Click({ if ($UI.Root.IsHitTestVisible) { Show-Menu $MoreMenu $UI.More 'Bottom' } })
+$UI.Theme.Add_Click({ Set-Look $(if ($Look -eq 'dark') { 'light' } else { 'dark' }) })
+$UI.Window.Add_KeyDown({
+    if (-not $UI.Root.IsHitTestVisible) { return }
+    if ($_.Key -eq 'F5') { $_.Handled = $true; Start-Check }
+    elseif ($_.Key -eq 'S' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control' -and $Stop -eq 'Edit' -and $Ed) { $_.Handled = $true; Invoke-Press 'save' }
+})
+$UI.Window.Add_Closing({ if (-not $UI.Root.IsHitTestVisible -or -not (Close-Editor)) { $_.Cancel = $true } })    # not in the middle of a job, and ask before losing what was typed
+$UI.Window.Add_ContentRendered({ Update-Window })
+
+# ---- Run ----
+[void]$UI.Window.ShowDialog()
