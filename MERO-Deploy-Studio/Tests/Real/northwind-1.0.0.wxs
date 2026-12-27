@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="3d1b6a52-77c4-4f0e-9a35-2c8e41d7b601" Name="Northwind Notes" Language="1033" Version="1.0.0" Manufacturer="Northwind" UpgradeCode="b54e0c19-6f1d-4d8a-8a27-90c3e5f7a212">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" />
+    <Media Id="1" Cabinet="a.cab" EmbedCab="yes" />
+    <Property Id="AUTOUPDATE" Value="1" />
+    <Property Id="THEME" Value="light" />
+    <Property Id="SiteName" Value="It's [the] vendor" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Northwind Notes">
+          <Component Id="Main" Guid="7e2f4c90-1b8d-4a63-9d05-f1a6b3c8e740" Win64="yes">
+            <File Id="Readme" Source="readme.txt" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop">
+        <Component Id="Desk" Guid="5a9d0e37-c2f4-4b16-8e7a-0d3b6c91f258">
+          <Shortcut Id="DeskLink" Name="Northwind Notes" Target="[INSTALLDIR]readme.txt" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Northwind\Notes" Name="Desk" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" Name="Programs">
+        <Component Id="Menu" Guid="c84b1f65-2d7e-49a0-b3c1-6e5f8a02d947">
+          <Shortcut Id="MenuLink" Name="Northwind Notes" Target="[INSTALLDIR]readme.txt" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Northwind\Notes" Name="Menu" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="All" Level="1"><ComponentRef Id="Main" /><ComponentRef Id="Desk" /><ComponentRef Id="Menu" /></Feature>
+  </Product>
+</Wix>
