@@ -9,7 +9,7 @@
 .NOTES
     Company:        MERO Corporation
     Author:         MERO Endpoint
-    Version:        1.7
+    Version:        1.9
 #>
 param([string]$Template = (Join-Path (Split-Path $PSScriptRoot) 'Template'))
 
@@ -56,7 +56,7 @@ function global:New-Rights($Rights, $Owner = 'S-1-5-32-544') {    # what Get-Acl
 }
 
 $Fakes = @{
-    'Get-ItemProperty'    = { param($Path) if ("$Path" -match 'HKLM.*Uninstall') { @($PC.Apps) } elseif ("$Path" -like 'HKLM:\SOFTWARE\MERO-Deploy*') { [pscustomobject]@{ Defers = $PC.Defers; Missed = $PC.Missed } } }
+    'Get-ItemProperty'    = { param($Path) if ("$Path" -match 'HKLM.*Uninstall') { @($PC.Apps) } elseif ("$Path" -match 'HKEY_USERS.*Uninstall') { @($PC.Own | Where-Object { $_ }) } elseif ("$Path" -like 'HKLM:\SOFTWARE\MERO-Deploy*') { [pscustomobject]@{ Defers = $PC.Defers; Missed = $PC.Missed } } }
     'Set-ItemProperty'    = { param($Path, $Name, $Value) if ($Name -eq 'Defers') { $PC.Defers = $Value; $PC.Key = $Path } elseif ($Name -eq 'Missed') { $PC.Missed = $Value } elseif ($Name -eq 'StubPath') { $PC.Stubs += $Value } }
     'New-Item'            = { param($Path, $ItemType, [switch]$Force) if ("$Path" -notlike 'HK*') { Microsoft.PowerShell.Management\New-Item $Path -ItemType Directory -Force } }
     'Remove-Item'         = { param($Path, $LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction) $At = "$Path$LiteralPath"; if ($At -like 'HK*') { $PC.Defers = 0 } elseif ($At -like '*MERO-*') { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $At -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -66,6 +66,7 @@ $Fakes = @{
         $Code = 0; $PC.Ran += "$FilePath;"; $PC.Args += "$ArgumentList;"
         if ("$ArgumentList" -match '/x (\{.+?\})') { $PC.Apps.Remove(($PC.Apps | Where-Object { $_.PSChildName -eq $Matches[1] })); $Code = $PC.UninstallCode }
         elseif ("$FilePath" -eq 'C:\Vendor\unins.exe') { $PC.Apps.Clear() }
+        elseif ($PC.Adds -and $PC.Adds[0][2] -eq 'me') { $PC.Own = New-Entry $PC.Adds[0][0] $PC.Adds[0][1] }    # puts it on for one user only
         else { $Code = $PC.ExitCode; foreach ($One in $PC.Adds) { [void]$PC.Apps.Add((New-Entry $One[0] $One[1])) } }
         [pscustomobject]@{ Id = 1; Handle = 1; HasExited = $true; ExitCode = $Code }
     }
@@ -201,11 +202,39 @@ try {
     Check 'An installer with square brackets in its name works' ($R.Exit -eq 0)
     $R = Invoke-Package @{ InstallArgs = "'/S /license LIC-777 ADMINPASS=HUSH1 PIN=4321 LICENSEKEY=ABC-123 PASSWORD=""my secret"" /key XYZ789 INSTALLLEVEL=3'" } @() @(, @('Contoso', '2.0'))
     Check 'Keys and passwords stay out of the log' ($R.Text -notmatch 'ABC-123|my secret|XYZ789|LIC-777|HUSH1|4321' -and $R.Text -match 'INSTALLLEVEL=3')
+
+    # Going back to an older version
+    $R = Invoke-Package @{ GoBack = '$true' } @(, @('Contoso', '3.0')) @(, @('Contoso', '2.0'))
+    Check 'Go back takes the newer one off and puts this one on' ($R.Exit -eq 0 -and "$($R.Names)" -eq 'Contoso 2.0' -and $R.Text -match 'Going back to 2\.0\. 3\.0 is installed now') $R.Text
+    $R = Invoke-Package @{} @(, @('Contoso', '3.0')) @(, @('Contoso', '2.0'))
+    Check 'Without it, a newer one is left alone' ($R.Exit -eq 0 -and "$($R.Names)" -eq 'Contoso 3.0' -and $R.Text -match 'nothing to do') $R.Text
+    $R = Invoke-Package @{ GoBack = '$true' } @(, @('Contoso', '2.0')) @(, @('Contoso', '2.0'))
+    Check 'Go back does nothing if this version is already on' ($R.Exit -eq 0 -and -not $R.Ran -and $R.Text -match 'nothing to do') $R.Text
+    $R = Invoke-Package @{ GoBack = '$true' } @(, @('Contoso', '1.0')) @(, @('Contoso', '2.0'))
+    Check 'Go back does not remove an older one unless told to' ($R.Exit -eq 0 -and $R.Text -notmatch 'Removing') $R.Text
+    $R = Invoke-Package @{ GoBack = '$true'; RemoveOld = '$true' } @(@('Contoso', '1.0'), @('Contoso', '3.0')) @(, @('Contoso', '2.0'))
+    Check 'With both ticked, only this version is left' ($R.Exit -eq 0 -and "$($R.Names)" -eq 'Contoso 2.0') $R.Text
+    $R = Invoke-Package @{ GoBack = '$true'; Branch = "'8.0'"; Version = "'8.0.1'" } @(@('Contoso', '8.0.5'), @('Contoso', '9.0.1')) @(, @('Contoso', '8.0.1'))
+    Check 'Go back keeps to its release line' ($R.Exit -eq 0 -and "$($R.Names)" -match '9\.0\.1' -and "$($R.Names)" -match '8\.0\.1' -and "$($R.Names)" -notmatch '8\.0\.5') "$($R.Names) $($R.Text)"
+    $R = Invoke-Package @{ GoBack = '$true' } @(, @('Contoso', '3.0')) @(, @('Contoso', '2.0')) -File ''
+    Check 'Go back removes nothing if the installer is missing' ($R.Exit -eq 1 -and "$($R.Names)" -eq 'Contoso 3.0') $R.Text
+    $R = Invoke-Package @{ GoBack = '$true' } @(, @('Contoso', '3.0')) @(, @('Contoso', '2.0')) -Open -SignedIn -Window 'Deferred'
+    Check 'Go back can be deferred, and removes nothing then' ("$($R.Names)" -eq 'Contoso 3.0' -and $R.Exit -ne 0) $R.Text
+    $R = Invoke-Package @{ AppName = "'QGIS'"; Version = "'4.4.0'"; RemoveOld = '$true' } @(, @("QGIS 3.44.4 'Solothurn'", '3.44.4')) @(, @("QGIS 4.4.0 'Next'", '4.4.0'))
+    Check 'An old QGIS is removed, whatever its nickname' ($R.Exit -eq 0 -and "$($R.Names)" -match '4\.4\.0$' -and $R.Names.Count -eq 1) $R.Text
+
+    # An install that nobody else can see, and names that are nearly right
+    $R = Invoke-Package @{} @() @(, @('Contoso', '2.0', 'me'))
+    Check 'An install for one user only fails, and says why' ($R.Exit -eq 1 -and $R.Text -match 'for one user only' -and $R.Text -match '/InstallationType=AllUsers') $R.Text
+    $R = Invoke-Package @{} @() @(, @('Contoso (Studio Edition)', '2.0'))
+    Check 'A name that is nearly right is given in the log' ($R.Exit -eq 1 -and $R.Text -match 'a name like it: Contoso \(Studio Edition\)' -and $R.Text -notmatch 'one user only') $R.Text
+    $R = Invoke-Package @{ AppName = "'Anaconda3'"; Version = "'2026.07'"; RemoveOld = '$true' } @(, @('Anaconda3 2022.10 (Python 3.9.13 64-bit)', '2022.10')) @(, @('Anaconda3 2026.07-1 (Python 3.13.9 64-bit)', '2026.07-1'))
+    Check 'An old Anaconda is removed first, and the new one is found' ($R.Exit -eq 0 -and $R.Names.Count -eq 1 -and $R.Names[0] -match '2026') $R.Text
 }
 finally { foreach ($Name in $Fakes.Keys) { Microsoft.PowerShell.Management\Remove-Item "function:$Name" } }
 
 # ---- Part 2: Studio's own functions ----
-$Need = '$Shared', '$Matching', '$OldCommon', '$OldRemoval', '$UserRemoval', '$Detect', '$DetectGone', '$SandboxTest', '$Slots', '$Jobs', '$Own', '$Junk', '$NameFormat', '$RunFile', '$Rows', '$Intune', '$MsiTrouble', '$MsiPair', '$MsiLocked', '$UpdateOn', '$UpdateOff'
+$Need = '$Shared', '$Matching', '$OldCommon', '$OldRemoval', '$UserRemoval', '$Detect', '$DetectGone', '$DetectExact', '$SafeSums', '$SandboxTest', '$Slots', '$Jobs', '$Own', '$Junk', '$NameFormat', '$RunFile', '$Rows', '$Intune', '$MsiTrouble', '$MsiPair', '$MsiLocked', '$UpdateOn', '$UpdateOff'
 $Code = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-Studio.ps1'))
 $Tree = [Management.Automation.Language.Parser]::ParseInput($Code, [ref]$null, [ref]$null).EndBlock.Statements
 $Load = foreach ($Part in $Tree) {
@@ -250,9 +279,72 @@ Check 'The script editor has the full .msi log tick box' ($StudioText -match "@\
 Check 'The script template has FullMsiLog, off' ($AppText -match '(?m)^\$FullMsiLog\s*=\s*\$false')
 . ([scriptblock]::Create($Shared['Protect-Arg']))
 foreach ($One in @('plain', 'plain'), @('a"b', 'a\"b'), @('a\"b', 'a\\\"b'), @('C:\App\', 'C:\App\\')) { Check "Command line text $($One[0]) becomes $($One[1])" ((Protect-Arg $One[0]) -ceq $One[1]) }
-$Yaml = "InstallerType: exe`r`nInstallerSwitches:`r`n  Silent: /S`r`n  SilentWithProgress: /passive`r`nInstallers:`r`n- Architecture: x64`r`n  InstallerSha256: AAA`r`n"
-Check 'A winget switch is read' ((Read-WingetManifest $Yaml 'AAA').Silent -eq '/S' -and (Read-WingetManifest $Yaml 'AAA').Exact)
-Check 'A blank winget switch does not take the next line' (-not (Read-WingetManifest $Yaml.Replace('Silent: /S', 'Silent:') 'AAA').Silent)
+# The list of common apps from winget
+$List = @(Import-Csv (Join-Path $Template 'Winget apps.csv'))
+Check 'The winget list has about 200 apps' ($List.Count -ge 190) $List.Count
+$Off = @($List | Where-Object { -not $_.Pattern -or $_.Pattern -notlike '*.exe' -or $_.Pattern -like '`**' -or -not $_.InstallArgs -or ($_.WingetId -and $_.WingetId -notmatch '^[\w+-]+(\.[\w+-]+)+$') -or "$($_.InstallArgs)" -match '[\x00-\x1F;&|<>`$]|https?:' -or $_.AppName -match '[\x00-\x1F<>`$]' -or ($_.Everyone -and $_.InstallArgs -notlike "*$($_.Everyone)*") -or $_.Scope -notin '', 'user' })
+Check 'Every line of it is sound' (-not $Off) ($Off.Pattern -join ', ')
+Check 'No file name is in it twice' (@($List.Pattern | Group-Object | Where-Object { $_.Count -gt 1 }).Count -eq 0)
+foreach ($One in @('python-3.13.1-amd64.exe', 'InstallAllUsers=1'), @('python-3.12.10.exe', 'InstallAllUsers=1'), @('pycharm-community-2025.2.6.exe', '/S'), @('Miniconda3-latest-Windows-x86_64.exe', '/InstallationType=AllUsers'), @('RStudio-2026.12.1-304.exe', '/allusers'), @('OneDriveSetup.exe', '/allusers')) { Check "$($One[0]) is in the list" ("$((Get-ListedApp $One[0]).InstallArgs)" -like "*$($One[1])*") (Get-ListedApp $One[0]).InstallArgs }
+Check 'The closest file name wins' ((Get-ListedApp 'pycharm-community-2025.2.6.exe').WingetId -eq 'JetBrains.PyCharm.Community' -and (Get-ListedApp 'pycharm-2026.3.2.exe').WingetId -eq 'JetBrains.PyCharm')
+Check 'An unknown installer is not in it' ($null -eq (Get-ListedApp 'contoso-1.0.exe') -and $null -eq (Get-ListedApp 'setup.exe'))
+$Conda = Get-InstallerInfo (New-FakeFile 'Anaconda3-2026.07-1-Windows-x86_64' '')
+Check 'Anaconda is filled in for everyone, with the folder last' ($Conda.Name -eq 'Anaconda3' -and $Conda.InstallArgs -match '^/InstallationType=AllUsers .*/S /D=C:\\ProgramData\\Anaconda3$' -and $Conda.Version -eq '2026.07') "$($Conda.Name) | $($Conda.Version) | $($Conda.InstallArgs)"
+Check 'Known apps.csv wins over the winget list' ((Get-InstallerInfo (New-FakeFile 'winrar-x64-730' '7.30')).InstallArgs -eq '/S')
+Check 'A gap in Known apps.csv is filled from the winget list' ((Get-InstallerInfo (New-FakeFile 'VSCodeSetup-x64-1.151.1' '1.151.1')).InstallArgs -match 'VERYSILENT')
+foreach ($One in 'Anaconda3 2022.10 (Python 3.9.13 64-bit)', 'Anaconda3 2026.07-1 (Python 3.13.9 64-bit)') { Check "Matching: '$One' is 'Anaconda3'" (Test-AppName (Get-Entry $One '2022.10') 'Anaconda3') }
+Check 'Matching: the full Anaconda name still works' (Test-AppName (Get-Entry 'Anaconda3 2022.10 (Python 3.9.13 64-bit)' '2022.10') 'Anaconda3 2022.10 (Python 3.9.13 64-bit)')
+foreach ($One in @("QGIS 3.44.4 'Solothurn'", 'QGIS', '3.44.4'), @('MySQL Workbench 8.0 CE', 'MySQL Workbench', '8.0.47'), @('MongoDB 8.0.11 2008R2Plus SSL (64 bit)', 'MongoDB', '8.0.11')) { Check "Matching: '$($One[0])' is '$($One[1])'" (Test-AppName (Get-Entry $One[0] $One[2]) $One[1]) }
+foreach ($One in @('MongoDB Compass', 'MongoDB'), @("QGIS 3.44.4 'Solothurn' Plugin Pack", 'QGIS'), @('MySQL Workbench 8.0 CE Tools', 'MySQL Workbench'), @("Contoso 2.0 'Nick'", 'Contoso')) { Check "Matching: '$($One[0])' is not '$($One[1])'" (-not (Test-AppName (Get-Entry $One[0] '8.0.11') $One[1])) }
+Check 'Matching: the extra words are only allowed for Anaconda' (-not (Test-AppName (Get-Entry 'Contoso 2.0 (Python 3.9.13 64-bit)' '2.0') 'Contoso') -and -not (Test-AppName (Get-Entry 'Anaconda Navigator' '2.0') 'Anaconda'))
+
+
+# Apps you tell Studio to remember
+$MyFile = Join-Path $Lib 'My apps.csv'
+function New-FakeSetup($Name, $Product, $Version) { [pscustomobject]@{ Extension = '.exe'; BaseName = $Name; FullName = "C:\$Name.exe"; VersionInfo = [pscustomobject]@{ ProductName = $Product; ProductVersion = $Version; CompanyName = 'Vendor' } } }
+$Net2 = New-FakeSetup 'setup' 'Paxton Net2 6.7' '6.7'
+Check 'Nothing is remembered to start with' ($null -eq (Get-MyApp $Net2) -and -not (Test-Path $MyFile))
+Save-MyApp (New-MyApp $Net2 @{ AppName = 'Paxton Net2'; InstallArgs = '/install /quiet /norestart'; UninstallArgs = '/quiet'; CloseApps = 'net2', 'net2svc' } 'Paxton')
+$Next = New-FakeSetup 'setup' 'Paxton Net2 6.8' '6.8'
+$Got  = Get-InstallerInfo $Next
+Check 'A remembered setup.exe is known by what is inside it, in its next version too' ($Got.Name -eq 'Paxton Net2' -and $Got.InstallArgs -eq '/install /quiet /norestart' -and $Got.UninstallArgs -eq '/quiet' -and $Got.CloseApps -eq 'net2,net2svc' -and $Got.Vendor -eq 'Paxton' -and $Got.Mine) ($Got | Out-String)
+Check 'Another setup.exe is not taken for it' (-not (Get-InstallerInfo (New-FakeSetup 'setup' 'Other App' '6.8')).Mine -and -not (Get-InstallerInfo (New-FakeSetup 'setup' '' '')).Mine)
+Save-MyApp (New-MyApp $Next @{ AppName = 'Paxton Net2'; InstallArgs = '/new'; UninstallArgs = ''; CloseApps = '' } 'Paxton')
+Check 'Remembering it again replaces the line' (@(Import-Csv $MyFile).Count -eq 1 -and (Get-InstallerInfo $Next).InstallArgs -eq '/new')
+Save-MyApp (New-MyApp (New-FakeSetup 'vlc-3.0.24-win64' '' '') @{ AppName = 'VLC media player'; InstallArgs = '/S /mine'; UninstallArgs = '/S'; CloseApps = 'vlc' } 'VideoLAN')
+Check 'Yours win over the lists that come with Studio' ((Get-InstallerInfo (New-FakeSetup 'vlc-3.0.25-win64' '' '')).InstallArgs -eq '/S /mine' -and @(Import-Csv $MyFile).Count -eq 2)
+Check 'A name that could be any app is refused' ($(try { $null = New-MyApp (New-FakeSetup 'setup_x64' '' '') @{ AppName = 'A' } ''; $false } catch { "$_" -match 'could be any app' }))
+Save-MyApp (New-MyApp (New-FakeSetup 'Con[1] toso' '' '') @{ AppName = 'Con'; InstallArgs = '/c "x"' } 'V')
+Check 'Odd letters in a name are kept safe' ((Get-MyApp (New-FakeSetup 'Con[1] toso' '' '')).InstallArgs -eq '/c "x"' -and -not (Get-MyApp (New-FakeSetup 'Con1 toso' '' '')))
+[IO.File]::Delete($MyFile)
+
+# What a removal package needs, from an app on this PC
+function New-Arp($Name, $Ver, $Line, $Quiet, $Icon, $Msi = 0) { [pscustomobject]@{ DisplayName = $Name; DisplayVersion = $Ver; UninstallString = $Line; QuietUninstallString = $Quiet; DisplayIcon = $Icon; WindowsInstaller = $Msi; PSPath = 'x' } }
+$Got = Get-RemovalGuess (New-Arp 'Wireshark 4.6.4 x64' '4.6.4' '"C:\Program Files\Wireshark\uninstall-wireshark.exe"' '"C:\Program Files\Wireshark\uninstall-wireshark.exe" /S' 'C:\Program Files\Wireshark\Wireshark.exe')
+Check 'Picking an app gives its name without the version, and what to close' ($Got.AppName -eq 'Wireshark' -and $Got.CloseApps -eq 'Wireshark' -and $Got.UninstallArgs -eq '') ($Got | Out-String)
+$Got = Get-RemovalGuess (New-Arp 'GIMP 3.2.4' '3.2.4' '"C:\Program Files\GIMP 3\uninst\unins000.exe"' '' '"C:\Program Files\GIMP 3\bin\gimp-3.exe",0')
+Check 'The switch is worked out from the uninstaller' ($Got.UninstallArgs -eq '/VERYSILENT /NORESTART' -and $Got.CloseApps -eq 'gimp-3') ($Got | Out-String)
+Check 'A bundle in the package cache gets the quiet switch' ((Get-RemovalGuess (New-Arp 'FSLogix Apps' '2.9' '"C:\ProgramData\Package Cache\{1}\FSLogixAppsSetup.exe"  /uninstall' '' '')).UninstallArgs -eq '/quiet /norestart')
+$Got = Get-RemovalGuess (New-Arp 'Azul Zulu JDK 25.34.17 (25.0.3), 64-bit' '25.34.17' 'MsiExec.exe /X{1}' '' '' 1)
+Check 'Java keeps to its release line, and an .msi needs no switch' ($Got.AppName -eq 'Azul Zulu JDK' -and $Got.Branch -eq '25 x64' -and $Got.UninstallArgs -eq '') ($Got | Out-String)
+$Got = Get-RemovalGuess (New-Arp 'Contoso 2.0 (Studio Edition)' '2.0' 'x.exe' '' 'C:\WINDOWS\Installer\{1}\setup.exe')
+Check 'A name with other words in it is used whole, and an installer is not a process to close' ($Got.AppName -eq 'Contoso 2.0 (Studio Edition)' -and $Got.CloseApps -eq '') ($Got | Out-String)
+
+# Looking a switch up opens the browser. Studio fetches nothing
+Check 'The page for a known app is its winget folder' ((Get-SwitchPage 'Python.Python.3.13' 'Python') -eq 'https://github.com/microsoft/winget-pkgs/tree/master/manifests/p/Python/Python/3/13')
+Check 'Any other app gets a search, with its name made safe' ((Get-SwitchPage '' 'A & B "x"') -match '^https://www\.bing\.com/search\?q=A%20%26%20B%20%22x%22%20silent' -and (Get-SwitchPage 'x/../../y' 'App') -match '^https://www\.bing')
+Check 'Power Automate has its uninstall switch too' ((Get-InstallerInfo (New-FakeFile 'Setup.Microsoft.PowerAutomate' '2.75')).UninstallArgs -eq '-Silent')
+${function:Real-Kind} = ${function:Get-InstallerKind}; ${function:Real-Info2} = ${function:Get-InstallerInfo}
+function Get-Item { [pscustomobject]@{ Name = 'x' } }
+function Get-InstallerKind { @{ Name = 'NSIS'; Use = '/S' } }
+function Get-InstallerInfo { @{ InstallArgs = ''; WingetId = 'WiresharkFoundation.Wireshark' } }
+$Note = Get-SwitchNote 'C:\x.exe'
+Check 'Look up says the switch and why' ($Note.Use -eq '/S' -and $Note.Why -match 'made with NSIS' -and $Note.Id -eq 'WiresharkFoundation.Wireshark')
+function Get-InstallerInfo { @{ InstallArgs = '/q'; WingetId = ''; Mine = $true } }
+Check 'Look up puts your own first' ((Get-SwitchNote 'C:\x.exe').Use -eq '/q' -and (Get-SwitchNote 'C:\x.exe').Why -match 'remember')
+Remove-Item function:Get-Item
+${function:Get-InstallerKind} = ${function:Real-Kind}; ${function:Get-InstallerInfo} = ${function:Real-Info2}
+Check 'Studio does not run winget, or read web pages\' ($StudioText -notmatch 'winget\.exe|raw\.githubusercontent')
 Check 'A curly apostrophe is quoted safely' ((& ([scriptblock]::Create((Quote $Curly)))) -eq $Curly)
 $Trap = "X$([char]0x2019);throw 'ran';$([char]0x2019) #> throw 'ran' <#"
 Check 'A comment marker cannot be hidden inside another' ((Plain 'x ##>> <<## #<#> y') -notmatch '#>|<#' -and (Set-Developer "<#`r`n    Author:         A`r`n#>" 'x ##>> throw 1 <<##') -match '(?s)^<#.*Developer:.*\r\n#>$' -and ((Set-Developer "<#`r`n    Author:         A`r`n#>" 'x ##>> y') -split '#>').Count -eq 2)
@@ -430,12 +522,50 @@ Check 'A swapped installer fails' ("$((Get-Check | ForEach-Object { $_ } | Where
 $Now = [IO.File]::ReadAllText($Script.FullName)
 [IO.File]::WriteAllText($Script.FullName, ($Now -replace 'Version:        \d+\.\d+', 'Version:        3.4').Replace('function Test-Open', 'function Test-Opened'))
 Check 'An older script without the safety fixes fails' ("$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'FAIL' }).Text)" -match 'older script')
+foreach ($Made in '4.3', '4.4') {    # the real scripts that Studio 6.9 to 7.6 made, with this package's settings
+    $Past = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "Old/script-$Made.txt"))
+    [IO.File]::WriteAllText($Script.FullName, $Past, (New-Object Text.UTF8Encoding $true))
+    $Keep = Read-Script (New-Item (Join-Path $Temp 'now.ps1') -ItemType File -Value $Now -Force).FullName
+    Write-Script $Script.FullName @{ AppName = Quote $Keep.AppName; Version = Quote $Keep.Version; Branch = Quote $Keep.Branch; Installer = Quote $Keep.Installer; InstallArgs = Quote $Keep.InstallArgs; UninstallArgs = Quote $Keep.UninstallArgs }
+    $Past = [IO.File]::ReadAllText($Script.FullName)
+    $Said = Get-Check | ForEach-Object { $_ }
+    Check "A package made with script $Made is still good" ($Said.State -notcontains 'FAIL' -and "$($Said.Text)" -match 'still safe to use') "$(($Said | Where-Object { $_.State -eq 'FAIL' }).Text)"
+}
+[IO.File]::WriteAllText($Script.FullName, $Past.Replace('$Full.Length -gt 300', '$Full.Length -gt 900'), (New-Object Text.UTF8Encoding $true))
+Check 'One changed by hand is not waved through' ("$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'FAIL' }).Text)" -match 'older script')
+[IO.File]::WriteAllText($Script.FullName, $Now, (New-Object Text.UTF8Encoding $true))
+${function:Real-Listed} = ${function:Get-ListedApp}
+function Get-ListedApp { [pscustomobject]@{ Pattern = 'contoso*.exe'; InstallArgs = '/S /allusers ACCEPT_EULA=1'; Everyone = '/allusers'; Scope = ''; WingetId = 'A.B' } }
+Check 'A switch that leaves out all users is a warning' ("$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'WARN' }).Text)" -match 'just for one person or for everyone')
+Write-Script $Script.FullName @{ InstallArgs = "'/S /allusers ACCEPT_EULA=1'" }
+$Said = Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'WARN' }
+Check 'A switch from winget is marked to be tested first' ("$($Said.Text)" -match "from Microsoft's winget catalogue" -and "$($Said.Fix)" -match 'accepts the licence' -and "$($Said.Text)" -notmatch 'just for one person') "$($Said.Text)"
+function Get-ListedApp { [pscustomobject]@{ Pattern = 'contoso*.exe'; InstallArgs = '/S'; Everyone = ''; Scope = 'user'; WingetId = 'A.B' } }
+Check 'An installer for one user only is a warning' ("$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'WARN' }).Text)" -match 'only installs for one user')
+${function:Get-ListedApp} = ${function:Real-Listed}
+${function:Real-Test} = ${function:Get-ItemProperty}
+function Get-ItemProperty($Path) { if ("$Path" -match 'HKLM.*Uninstall') { Get-Entry "$($Set.AppName) Studio Edition" '1.0' } }
+Check 'A similar name on this PC is a warning' ("$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'WARN' }).Text)" -match 'not matched, because the name has other words')
+if (${function:Real-Test}) { ${function:Get-ItemProperty} = ${function:Real-Test} } else { Remove-Item function:Get-ItemProperty }
 [IO.File]::WriteAllText($Script.FullName, $Now, (New-Object Text.UTF8Encoding $true))
 Write-Script $Script.FullName @{ Version = "'3.0.25'" }
 Check 'The check notices when Detect.ps1 is out of step' ("$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'FAIL' }).Text)" -match 'Detect.ps1 does not match the script')
 Update-Detection $Set.AppName '3.0.25' ''
 Check 'Saving puts Detect.ps1 back in step' ((Get-Check).State -notcontains 'FAIL')
 $Kept = [IO.File]::ReadAllText($Script.FullName)
+Write-Script $Script.FullName @{ GoBack = '$true' }
+$Said = Get-Check | ForEach-Object { $_ }
+Check 'Go back is a warning, and Detect.ps1 has to change with it' ("$(($Said | Where-Object { $_.State -eq 'WARN' }).Text)" -match 'Goes back to 3\.0\.25' -and "$(($Said | Where-Object { $_.State -eq 'FAIL' }).Text)" -match 'Detect.ps1 does not match')
+Update-Detection $Set.AppName '3.0.25' '' $true
+Check 'Saving with Go back ticked puts Detect.ps1 in step' ((Get-Check).State -notcontains 'FAIL') "$((Get-Check | ForEach-Object { $_ } | Where-Object { $_.State -eq 'FAIL' }).Text)"
+Update-Detection $Set.AppName '3.0.25' ''
+[IO.File]::WriteAllText($Script.FullName, $Kept, (New-Object Text.UTF8Encoding $true))
+foreach ($One in @(@('2.0'), $true), @(@('3.0'), $false), @(@('1.0', '2.0'), $true), @(@('2.0', '3.0'), $false), @(@('2.0.0'), $true), @(@(), $false)) {
+    $global:Row1 = @($One[0] | ForEach-Object { Get-Entry 'Contoso' $_ })
+    $Said = & ([scriptblock]::Create("function Get-ItemProperty { `$global:Row1 }`n" + ((Get-DetectText 'Contoso' '2.0' '' -Exact $true) -replace 'exit \d')))
+    Check "Exact detection with '$($One[0])' installed is $($One[1])" ([bool]("$Said" -eq 'confirmed') -eq $One[1]) "$Said"
+}
+Check 'Going back on Java with no release line is refused' ($(try { Assert-Setting @{ AppName = 'Azul Zulu JDK'; GoBack = 'Yes'; Branch = '' }; $false } catch { "$_" -match 'every newer one' }))
 Write-Script $Script.FullName @{ Branch = "'3.0'" }
 Update-Detection $Set.AppName '3.0.25' '3.0'
 Write-Script $Script.FullName @{ Branch = "''" }

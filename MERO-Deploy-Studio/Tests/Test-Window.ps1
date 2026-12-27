@@ -63,9 +63,10 @@ function Rest($Time = 250) { $Until = (Get-Date).AddMilliseconds($Time); do { Wa
 function Snap($Top, $Name) {    # a picture of what is in a window
     $Draw = $Top.Content
     $Draw.UpdateLayout()
-    $Map = New-Object Windows.Media.Imaging.RenderTargetBitmap ([int]($Draw.ActualWidth * 1.5)), ([int]($Draw.ActualHeight * 1.5)), 144, 144, ([Windows.Media.PixelFormats]::Pbgra32)
+    $Wide = $Draw.ActualWidth + $Draw.Margin.Left + $Draw.Margin.Right; $High = $Draw.ActualHeight + $Draw.Margin.Top + $Draw.Margin.Bottom
+    $Map = New-Object Windows.Media.Imaging.RenderTargetBitmap ([int]($Wide * 1.5)), ([int]($High * 1.5)), 144, 144, ([Windows.Media.PixelFormats]::Pbgra32)
     $Back = New-Object Windows.Media.DrawingVisual
-    $Pen  = $Back.RenderOpen(); $Pen.DrawRectangle($Top.Background, $null, (New-Object Windows.Rect 0, 0, $Draw.ActualWidth, $Draw.ActualHeight)); $Pen.Close()
+    $Pen  = $Back.RenderOpen(); $Pen.DrawRectangle($Top.Background, $null, (New-Object Windows.Rect 0, 0, $Wide, $High)); $Pen.Close()
     $Map.Render($Back); $Map.Render($Draw)
     $Png = New-Object Windows.Media.Imaging.PngBitmapEncoder
     $Png.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($Map))
@@ -119,9 +120,12 @@ Check 'It opens on the welcome page' ($LabSaw -match 'Start with an installer' -
 Check 'With no package open, no stop can be pressed' (-not @($LabStops | Where-Object { $UI["Stop$_"].IsEnabled }) -and (Feet) -eq '')
 Check 'The bottom line says which Studio this is' ($UI.Status.Text -match '^Studio \d+\.\d+\. Nothing is installed') $UI.Status.Text
 Check 'Nothing is cut off on the welcome page' (-not (Cut)) ((Cut) -join ' | ')
-Snap $UI.Window '1-welcome-light'
+$LabRows = @(Parts $UI.Body | Where-Object { $_ -is [Windows.Controls.Button] -and $_.Uid -like 'more:*' })
+Check 'The jobs that need no package are one card, each with its icon and a line about it' ($LabRows.Count -eq 4 -and -not @($LabRows | Where-Object { @(Parts $_ | Where-Object { $_ -is [Windows.Controls.TextBlock] -and $_.Text }).Count -lt 3 })) $LabRows.Count
+Snap $UI.Window '1-welcome-light'; Tint 'dark'; Snap $UI.Window '1-welcome-dark'; Tint 'light'
+$UI.Window.Width = 960; $UI.Window.Height = 560; Rest; Snap $UI.Window '1-welcome-small'; $UI.Window.Width = 1280; $UI.Window.Height = 840; Rest
 
-Open-Made $LabOne; Rest
+Open-Made $LabOne; Rest 500
 $LabSaw = Words $UI.Body
 $LabN = @{}; foreach ($LabS in 'PASS', 'WARN', 'FAIL') { $LabN[$LabS] = @($Rows | Where-Object { $_.State -eq $LabS }).Count }
 "INFO  $($LabN.PASS) passed, $($LabN.WARN) to review, $($LabN.FAIL) to fix: $(($Rows | Where-Object { $_.State -in 'WARN', 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')"
@@ -162,6 +166,19 @@ Check 'All of them can be copied' (Has ([Windows.Clipboard]::GetText()) (Get-Int
 Snap $UI.Window '6-intune-light'
 Tint 'dark'
 
+# ---- Movement ----
+Tint 'light'; "INFO  Animation is $(if ($Motion) { 'on' } else { 'off' }) in Windows"
+$LabMoves = $Motion; $Motion = $true
+Open-Stop 'Test'; $LabStart = $UI.Body.Opacity; Rest 40; $LabMid = $UI.Body.Opacity; Rest 500
+Check 'A new page fades in, and ends fully shown' ($LabMid -lt 1 -and $UI.Body.Opacity -eq 1) "$LabStart $LabMid $($UI.Body.Opacity)"
+Show-View; Rest 40; Check 'Drawing the same page again does not fade' ($UI.Body.Opacity -eq 1) $UI.Body.Opacity
+Check 'The line is orange as far as the package has got' ($UI.Done.RenderTransform.ScaleX -eq $(if ($Fails) { 0 } elseif ($Wrapped -and -not $Wrapped.Old) { 0.75 } else { 0.25 })) $UI.Done.RenderTransform.ScaleX
+$Marks.Clear(); Show-View; Rest 60; $LabMid = $UI.NodeCheck.RenderTransform.ScaleX; Rest 500
+Check 'A new result grows into place, and ends at full size' ($LabMid -lt 1 -and $UI.NodeCheck.RenderTransform.ScaleX -eq 1) "$LabMid $($UI.NodeCheck.RenderTransform.ScaleX)"
+$Motion = $false; Open-Stop 'Wrap'; Rest 40
+Check 'With animation off, nothing moves' ($UI.Body.Opacity -eq 1) $UI.Body.Opacity
+$Motion = $LabMoves; Open-Stop 'Check'; Rest
+
 # ---- Messages ----
 Later { param($Box) Snap $Box '7-question-dark'; $script:LabText = Words $Box; $Box.Close(); $script:LabStill = $Box.IsVisible; [void](Press $Box 'No') }
 $LabGot = Say "Does this installer need the internet?`n`nNo is safer." 'Question' 'YesNo' 'No'
@@ -187,7 +204,7 @@ $LabScript = Join-Path $LabOne $Pack.Script
 Click $UI.StopEdit; Rest
 $LabTabs = @($UI.Tabs.Children | ForEach-Object { $_.Content }) -join ', '
 Check 'The editor shows the settings and a tab for each place a step can go' ($UI.Editor.IsVisible -and -not $UI.Body.IsVisible -and (Words $UI.Editor) -match 'Minutes to warn the user' -and $LabTabs -eq 'Settings, Before install, After install, Before uninstall, After uninstall') $LabTabs
-Check 'Every setting in the script has its box' ($Ed.Boxes.Count -eq 21 -and -not @((Get-ScriptSetting) | Where-Object { -not $Ed.Boxes[$_] })) "$($Ed.Boxes.Count): $($Ed.Boxes.Keys -join ', ')"
+Check 'Every setting in the script has its box' ($Ed.Boxes.Count -eq 22 -and -not @((Get-ScriptSetting) | Where-Object { -not $Ed.Boxes[$_] })) "$($Ed.Boxes.Count): $($Ed.Boxes.Keys -join ', ')"
 Check 'Nothing is cut off in the editor' (-not (Cut)) ((Cut) -join ' | ')
 Snap $UI.Window '9-edit-light'
 foreach ($LabTone in 'dark', 'light') {
@@ -283,8 +300,48 @@ if (-not $Fails) {
 # ---- More ----
 function Menu { Click $UI.More; Rest 400; $All = @($MoreMenu.Items | Where-Object { $_.Tag } | ForEach-Object { "$($_.Header)=$($_.IsEnabled)" }) -join '; '; $MoreMenu.IsOpen = $false; Rest; $All }
 $LabItems = Menu
-Check 'More holds every tool' (@($MoreMenu.Items | Where-Object { $_.Tag }).Count -eq $MoreItems.Count -and $MoreItems.Count -eq 13) $LabItems
+Check 'More holds every tool' (@($MoreMenu.Items | Where-Object { $_.Tag }).Count -eq $MoreItems.Count -and $MoreItems.Count -eq 16) $LabItems
 Check 'For an .exe, the transform tools are greyed and say why' ($LabItems -match 'Add a transform \(\.mst\)\.\.\.=False; Make a transform from the settings \(only for an \.msi\)=False') $LabItems
+
+# ---- Help, About, the app list, and remembering an app ----
+$script:LabRan = @(); function Start-Process { $script:LabRan += "$args" }
+Start-More @($MoreItems | Where-Object { $_[0] -eq 'Help' })[0]
+Check 'Help opens the page that comes with Studio' ("$LabRan" -like '*Template\Help.html' -and (Test-Path (Join-Path $LabDir 'Template\Help.html'))) "$LabRan"
+$script:LabRan = @()
+Later { param($Box) Snap $Box '20-about-light'; $script:LabText = Words $Box; $script:LabDid = Press $Box 'merodeploystudio.com'; [void](Press $Box 'OK') }
+Start-More @($MoreItems | Where-Object { $_[0] -eq 'About' })[0]
+Check 'About says the version, who made it and the licence, and its button opens the site' ($LabText -match 'Version \d+\.\d+, \d\d/\d\d/\d{4}' -and $LabText -match 'Beardy Ranks and Blessed Billionaire' -and $LabText -match 'MIT' -and $LabDid -and "$LabRan" -eq 'https://merodeploystudio.com') "$LabText / $LabRan"
+Tint 'dark'; Later { param($Box) Snap $Box '21-about-dark'; [void](Press $Box 'OK') }; Show-About; Tint 'light'
+function Get-Installed { foreach ($One in @('Fabrikam Viewer 2.0', '2.0', 1), @('Wireshark 4.6.4 x64', '4.6.4', 0), @('Zulu', '1', 0)) { [pscustomobject]@{ DisplayName = $One[0]; DisplayVersion = $One[1]; WindowsInstaller = $One[2]; UninstallString = '"C:\Program Files\Wireshark\uninstall.exe"'; QuietUninstallString = ''; DisplayIcon = 'C:\Program Files\Wireshark\Wireshark.exe'; PSPath = 'x' } } }
+Later {
+    param($Box)
+    $Find = @(Parts $Box | Where-Object { $_ -is [Windows.Controls.TextBox] })[0]
+    Snap $Box '22-pick-light'
+    $Find.Text = 'wire'; Rest
+    $script:LabSeen = @(Parts $Box | Where-Object { $_ -is [Windows.Controls.Button] -and $_.IsVisible } | ForEach-Object { "$($_.Content)" }) -join ', '
+    [void](Press $Box 'Wireshark 4.6.4 x64')
+}
+$LabGot = Show-Installed
+Check 'The app list narrows as you type, and pressing one picks it' ($LabSeen -eq 'Wireshark 4.6.4 x64' -and $LabGot.DisplayName -eq 'Wireshark 4.6.4 x64') "$LabSeen / $($LabGot.DisplayName)"
+function Show-Installed { @(Get-Installed)[1] }
+$LabAns = @{ AppName = ''; Branch = ''; UninstallArgs = ''; CloseApps = '' }
+Later { param($Box) [void](Press $Box 'Pick an app on this PC...'); Rest; Snap $Box '23-removal-light'; [void](Press $Box 'Go') }
+[void](Show-Question 'Removal package' @(@('AppName', 'App'), @('Branch', 'Line'), @('UninstallArgs', 'Switch'), @('CloseApps', 'Close')) $LabAns 'Go' -Installed)
+Check 'Picking an app fills in the removal form' ($LabAns.AppName -eq 'Wireshark' -and $LabAns.CloseApps -eq 'Wireshark') ($LabAns | Out-String)
+$LabMine = Join-Path $LabDir 'Template\My apps.csv'
+Later { param($Box) $script:LabText = Words $Box; Later { param($Box) $script:LabText += Words $Box; [void](Press $Box 'OK') }; if (-not (Press $Box 'OK')) { [void](Press $Box 'Yes') } }    # the switch looks like a key here, so there are two messages
+Start-More @($MoreItems | Where-Object { $_[0] -eq 'Remember this app' })[0]; Rest
+$LabRow = @(if (Test-Path $LabMine) { Import-Csv $LabMine })
+Check 'Remember this app keeps it, without a licence key' ($LabRow.Count -eq 1 -and $LabRow[0].AppName -eq $Pack.App -and "$($LabRow[0].InstallArgs)" -notmatch 'AAAA-BBBB') "$($LabRow | Out-String) / $LabText"
+Remove-Item $LabMine -ErrorAction SilentlyContinue
+Click $UI.StopEdit; Rest
+Later { param($Box) Snap $Box '24-lookup-light'; $script:LabText = Words $Box; [void](Press $Box 'No') }
+Find-EditSwitch
+Check 'Look up switch says the switch itself' ($LabText -match 'Silent switch:  \S') $LabText
+$Ed.Boxes.GoBack.IsChecked = $true; $Ed.Boxes.GoBack.BringIntoView(); Rest; Snap $UI.Window '25-goback-light'; [void](Hit $UI.Foot 'save'); Rest
+Check 'Go back is saved, and Detect.ps1 with it' ((Read-Script (Join-Path $Folder $Pack.Script)).GoBack -eq $true -and [IO.File]::ReadAllText((Join-Path (Split-Path $Folder) 'Detection\Detect.ps1')) -match 'and nothing newer' -and (Words $UI.Body) -match 'Goes back to') (Words $UI.Body)
+Click $UI.StopEdit; Rest; $Ed.Boxes.GoBack.IsChecked = $false; [void](Hit $UI.Foot 'save'); Rest
+Remove-Item function:Start-Process
 
 # ---- A folder of packages ----
 Open-Whole (Join-Path $LabDir 'Packages'); Rest
@@ -396,7 +453,7 @@ Click $UI.StopEdit; Rest; $Ed.Boxes.AppName.Text = $LabLong.Trim(); [void](Hit $
 Check 'A very long name with brackets and quotes is kept and shown' ($Pack.App -eq $LabLong.Trim() -and $UI.Title.Text -like 'Contoso {Really} Long <Name> & "Quoted"*' -and $UI.Title.ToolTip -like '*Manager*') $UI.Title.Text
 foreach ($LabSize in @(960, 560), @(1040, 700), @(1280, 840)) {
     $UI.Window.Width = $LabSize[0]; $UI.Window.Height = $LabSize[1]
-    foreach ($LabS in $LabStops) { Open-Stop $LabS; Rest 80; $LabBadly = @(Cut); Check "At $($LabSize -join ' x ') nothing is cut off on $LabS" (-not $LabBadly -and $Stop -eq $LabS) "$Stop $($LabBadly -join ' | ')"; if ($LabSize[0] -eq 960 -and $LabS -in 'Edit', 'Check') { Snap $UI.Window "15-small-$LabS-light" } }
+    foreach ($LabS in $LabStops) { Open-Stop $LabS; Rest $(if ($LabSize[0] -eq 960) { 300 } else { 80 }); $LabBadly = @(Cut); Check "At $($LabSize -join ' x ') nothing is cut off on $LabS" (-not $LabBadly -and $Stop -eq $LabS) "$Stop $($LabBadly -join ' | ')"; if ($LabSize[0] -eq 960 -and $LabS -in 'Edit', 'Check') { Snap $UI.Window "15-small-$LabS-light" } }
 }
 [IO.File]::WriteAllText($LabFile, $LabCode + "`r`nif (")
 $LabText = ''; Answer 'OK'; Open-Stop 'Check'; Click $UI.StopEdit; Rest
