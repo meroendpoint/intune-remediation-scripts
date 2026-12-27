@@ -36,7 +36,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           26/12/2026
-    Version:        6.5
+    Version:        6.9
 #>
 
 param([string]$Folder, [string]$Report)
@@ -54,50 +54,62 @@ $Shared = @{}
 foreach ($Part in [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'MERO-Deploy-App.ps1')), [ref]$null, [ref]$null).EndBlock.Statements) {
     if ($Part -is [Management.Automation.Language.FunctionDefinitionAst]) { $Shared[$Part.Name] = $Part.Extent.Text }
 }
-. ([scriptblock]::Create("$($Shared['Test-AppName'])`n$($Shared['Hide-Secret'])"))
+. ([scriptblock]::Create("$($Shared['Test-AppName'])`n$($Shared['Hide-Value'])"))
 $Matching = "$($Shared['Get-Ver'])`n`n$($Shared['Test-AppName'])"
+
+function Hide-Secret($Text) {           # spots what looks like a password or licence key in ordinary text, for the report. Command lines go through Hide-Value, which hides every value it does not know
+    $Name = '(?:\w*(?:key|password|passwd|passcode|pwd|pword|passphrase|token|secret|serial|licen[cs]e|credential|activation|enrol|regcode|auth|connection_?string)\w*|\w*_?(?:pass|psw|pin|pid|cid|pw|otp|sig))'
+    $Out  = "$Text" -replace "(?i)((?<![\w])(?!\w*(?:accept|agree|terms))$Name\s*[=:]\s*|(?<=^|[\s'`"])[/-]{1,2}$Name\s+(?=[^\s/-]))(`"[^`"]*`"|'[^']*'|\S+)", '$1***'
+    $Out  = $Out -replace '(?<=://)[^/\s:@"]+:[^/\s@"]+(?=@)', '***'    # https://name:password@server
+    $Out  = $Out -replace '(?<![\w{.\\/-])(?=[\w-]*\d)[A-Za-z0-9]{4,12}(?:-[A-Za-z0-9]{4,12}){2,}(?![\w}.\\/-])', '***'    # shaped like a key, whatever it is called
+    $Out -replace '(?<=[=:]["'']?)(?=[^\s"'']*\d)(?=[^\s"'']*[A-Za-z])[A-Za-z0-9+/_-]{20,}={0,2}(?=["''\s]|$)', '***'      # a long run of letters and numbers
+}
 
 function Add($State, $Text, $Fix) { [void]$Rows.Add([pscustomobject]@{ State = $State; Group = $script:Group; Text = Hide-Secret $Text; Fix = $Fix }) }
 function Add-Intune($Name, $Value) { [void]$Intune.Add([pscustomobject]@{ Name = $Name; Value = $Value }) }
 function Html($Text) { [Net.WebUtility]::HtmlEncode($Text) -replace '(\$[A-Za-z]\w*)', '<code>$1</code>' }
 function Get-VerText($Text) { if ("$Text" -replace ',\s*', '.' -match '\d+(\.\d+){1,3}') { $Matches[0] } }    # the first version number in some text
-function Get-Ver($Text) { try { [version](Get-VerText $Text) } catch { } }    # nothing if a part is too long for Windows, such as a build stamp
-function Test-Version($Text) { "$Text" -match '^\d+(\.\d+){1,3}$' }    # typed exactly as Windows needs it, so v3.0 and 3.0-beta are not
+function Get-Ver($Text) { try { [version](Get-VerText $Text) } catch { } }
+function Test-Version($Text) { "$Text" -match '^\d{1,40}(\.\d{1,40}){1,3}$' }    # typed exactly as Windows needs it, so v3.0 and 3.0-beta are not
 function Test-Branch($Text) { "$Text" -match '^(\d+(\.\d+){0,2}( (x64|x86|arm64))?)?$' }
 function Get-Entry($Name, $Version) { [pscustomobject]@{ DisplayName = $Name; DisplayVersion = $Version } }    # as Add or Remove Programs would list it
 
 # Paths are [string] here because Windows Installer refuses the wrapped ones that Join-Path gives
-function Get-MsiValue([string]$Path, $Name) {    # reads a property such as ProductName from an .msi
-    try {
-        $Msi  = New-Object -ComObject WindowsInstaller.Installer
-        $Db   = $Msi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $Msi, @($Path, 0))
-        $View = $Db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Db, "SELECT Value FROM Property WHERE Property = '$Name'")
-        [void]$View.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $View, $null)
-        $Row  = $View.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $View, $null)
-        $Row.GetType().InvokeMember('StringData', 'GetProperty', $null, $Row, 1)
-    } catch { }
-}
+$MsiTrouble = New-Object Collections.ArrayList    # what went wrong reading .msi files, so a check never passes on something it could not read
+function Close-Com($All) { foreach ($One in $All) { if ($null -ne $One -and [Runtime.InteropServices.Marshal]::IsComObject($One)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($One) } } }    # lets go of the .msi straight away, or the next read of it can fail
 
 function Get-MsiRows([string]$Path, $Query, $Columns, [string]$Mst) {    # the rows of a table in an .msi, each one a list of text values. $Mst = see it with that transform applied
+    $Msi = $Db = $View = $Row = $Look = $Has = $null
+    $Table = if ($Query -match 'FROM `?(\w+)') { $Matches[1] }
     try {
         $Msi  = New-Object -ComObject WindowsInstaller.Installer
         $Db   = $Msi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $Msi, @($Path, 0))
-        if ($Mst) { try { [void]$Db.GetType().InvokeMember('ApplyTransform', 'InvokeMethod', $null, $Db, @($Mst, 63)) } catch { } }    # 63 = do not stop at small differences
+        if ($Mst) { try { [void]$Db.GetType().InvokeMember('ApplyTransform', 'InvokeMethod', $null, $Db, @($Mst, 63)) } catch { [void]$MsiTrouble.Add("the transform $(Split-Path $Mst -Leaf)") } }    # 63 = do not stop at small differences
+        $Look = $Db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Db, "SELECT ``Name`` FROM ``_Tables`` WHERE ``Name`` = '$Table'")
+        [void]$Look.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $Look, $null)
+        $Has  = $Look.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $Look, $null)
+        if (-not $Has) { return }      # an .msi does not need every table, so this is not a problem
         $View = $Db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Db, $Query)
         [void]$View.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $View, $null)
         while ($Row = $View.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $View, $null)) {
             , @(1..$Columns | ForEach-Object { $Row.GetType().InvokeMember('StringData', 'GetProperty', $null, $Row, $_) })
+            Close-Com $Row
         }
-    } catch { }
+    }
+    catch { [void]$MsiTrouble.Add("the $Table table") }
+    finally { Close-Com $Row, $View, $Has, $Look, $Db, $Msi }
 }
 
+function Get-MsiValue([string]$Path, $Name) { Get-MsiRows $Path "SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$Name'" 1 | ForEach-Object { $_[0] } | Select-Object -First 1 }    # reads a property such as ProductName from an .msi
+
 function Test-MsiTransform([string]$Path, [string]$Mst) {    # true if the .mst goes onto this .msi cleanly
+    $Msi = $Db = $null
     try {
         $Msi = New-Object -ComObject WindowsInstaller.Installer
         $Db  = $Msi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $Msi, @($Path, 0))
         [void]$Db.GetType().InvokeMember('ApplyTransform', 'InvokeMethod', $null, $Db, @($Mst, 0))
         $true
-    } catch { $false }
+    } catch { $false } finally { Close-Com $Db, $Msi }
 }
 
 function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [string]$Base) {    # makes an .mst that holds settings such as 'INSTALLLEVEL=3 INSTALLDIR="C:\App"'. $Base = an .mst to add them to
@@ -120,9 +132,8 @@ function New-MsiTransform([string]$Path, [string]$Settings, [string]$Mst, [strin
         if ($Base) { [void](& $Call $New 'ApplyTransform' @($Base, 63)) }    # keep what it already changes
         foreach ($Pair in $Pairs) {
             $Name = $Pair.Groups[1].Value
-            $Put  = $Pair.Groups[2].Value.Trim('"')
-            foreach ($Sql in ('DELETE FROM `Property` WHERE `Property` = ''{0}''' -f $Name), $(if ($Put) { 'INSERT INTO `Property` (`Property`, `Value`) VALUES (''{0}'', ''{1}'')' -f $Name, $Put })) {    # NAME="" takes the setting out, as an .msi cannot hold a blank one
-                if (-not $Sql) { continue }
+            $Value = $Pair.Groups[2].Value.Trim('"')
+            foreach ($Sql in ('DELETE FROM `Property` WHERE `Property` = ''{0}''' -f $Name), ('INSERT INTO `Property` (`Property`, `Value`) VALUES (''{0}'', ''{1}'')' -f $Name, $Value) | Select-Object -First $(if ($Value) { 2 } else { 1 })) {    # NAME="" takes the setting out. An .msi cannot hold a blank one
                 $View = & $Call $New 'OpenView' $Sql
                 [void](& $Call $View 'Execute' $null)
                 [void](& $Call $View 'Close' $null)
@@ -216,12 +227,12 @@ function Get-WingetRow($Lines) {    # the Id and Version from each row of 'winge
 }
 
 function Read-WingetManifest($Yaml, $Hash) {    # the installer type and silent switch, from the entry for this exact file if it is there
-    $Parts = $Yaml -split '(?m)^Installers:\s*$', 2
+    $Parts = $Yaml -split '(?m)^Installers:[ \t]*\r?$', 2
     $Block = ($Parts[1] -split '(?m)^- ') | Where-Object { $_ -match "InstallerSha256:\s*$Hash" } | Select-Object -First 1
     $Out = @{ Exact = [bool]$Block }
     foreach ($Key in 'InstallerType', 'Silent') {
         foreach ($Text in $(if ($Block) { $Block, $Parts[0] } else { $Parts[0], $Parts[1] })) {
-            if ("$Text" -notmatch "(?m)^\s*${Key}:[ \t]*(\S[^\r\n]*?)[ \t]*\r?$") { continue }    # a blank one must not read the next line
+            if ("$Text" -notmatch "(?m)^[ \t]*${Key}:[ \t]*(\S.*?)[ \t]*\r?$") { continue }
             $Value = $Matches[1]
             if ($Value -match '^([''"])(.*)\1$') { $Value = $Matches[2].Replace("''", "'") }
             $Out[$Key] = $Value
@@ -253,12 +264,27 @@ function Find-WingetSwitch($Path, $Name, $Version) {    # looks the installer up
     }
 }
 
-function Test-Current($Ast) {    # true if the script has the same matching and version rules as this Studio
-    foreach ($Name in 'Test-AppName', 'Get-Ver') {
-        $Has = $Ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Name }, $true)
-        if (-not $Has -or ($Has.Extent.Text -replace '\s+') -ne ($Shared[$Name] -replace '\s+')) { return $false }
+function Test-Current($Ast) {    # true if the script has the same matching rules as this Studio
+    $Has = $Ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Test-AppName' }, $true)
+    [bool]$Has -and ($Has.Extent.Text -replace '\s+') -eq ($Shared['Test-AppName'] -replace '\s+')
+}
+
+function Get-Stale($Ast) {    # the safety functions in the script that are missing, or not the same as in this Studio
+    foreach ($Name in $Shared.Keys | Sort-Object) {
+        $Has = @($Ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Name }, $true))
+        if ($Has.Count -ne 1 -or ($Has[0].Extent.Text -replace '\s+') -ne ($Shared[$Name] -replace '\s+')) { $Name }
     }
-    $true
+}
+
+function Fill($Text, $Map) {    # fills every @@WORD@@ in one go, so text that has just been put in is never filled again
+    [regex]::Replace($Text, '(= )?(@@[A-Z]+@@)( #)?', {
+        param($M)
+        $Key = $M.Groups[2].Value
+        if (-not $Map.ContainsKey($Key)) { return $M.Value }
+        $Value = "$($Map[$Key])"
+        if ($M.Groups[1].Success -and $M.Groups[3].Success) { $Value = $Value.PadRight(21) }    # the comments line up
+        $M.Groups[1].Value + $Value + $M.Groups[3].Value
+    })
 }
 
 function Test-Script($File) {
@@ -278,10 +304,16 @@ function Test-Script($File) {
     foreach ($Line in $Ast.EndBlock.Statements) {
         try { $S[$Line.Left.VariablePath.UserPath] = $Line.Right.Find({ $args[0] -is [Management.Automation.Language.ExpressionAst] }, $false).SafeGetValue() } catch { }
     }
+    $ShowIn = Hide-Value $S.InstallArgs      # as they are safe to show in the report
+    $ShowUn = Hide-Value $S.UninstallArgs
     if (-not $S.ContainsKey('AppName')) { Add FAIL 'There is no $AppName setting, so this is not a MERO Deploy script' 'Start from the latest MERO Deploy script and copy your settings in.'; return }
     if ($Ast.ParamBlock.Parameters.Name.VariablePath.UserPath -notcontains 'Silent') { Add WARN 'This is an older MERO Deploy script without the -Silent switch' 'Press More, then Update to a new version, to move it to the latest script.' }
 
-    if (-not (Test-Current $Ast)) { Add FAIL 'This is an older script. It can remove other apps or editions whose names start the same way, misread a very long version number, or close an app without an answer from the user' 'Press More, then Update to a new version, with the same installer. For a removal package, make it again.' }
+    $Stale = @(Get-Stale $Ast)
+    $Is    = '(?m)^\s+Version:\s+([\d.]+)'
+    $Same  = [regex]::Match([IO.File]::ReadAllText($File.FullName), $Is).Groups[1].Value -eq [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'MERO-Deploy-App.ps1')), $Is).Groups[1].Value
+    if     ($Stale -and -not $Same) { Add FAIL 'This is an older script without the latest safety fixes. It can remove the wrong app, or let an ordinary user take over the PC' 'Press More, then Update to a new version, with the same installer. For a removal package, make it again.' }
+    elseif ($Stale)                 { Add WARN "These built-in functions were changed by hand: $($Stale -join ', ')" 'Make sure that was meant. They keep the script safe when it runs as System.' }
 
     # ---- App ----
     $script:Group = 'App'
@@ -331,27 +363,32 @@ function Test-Script($File) {
         else                                    { Add WARN "No valid digital signature ($($Sig.Status))" 'Make sure it came from the vendor, and compare the SHA-256 below with the one on their site.' }
 
         if ($I.Extension -eq '.msi') {
+            $MsiTrouble.Clear()
             $Ver  = Get-MsiValue $I.FullName 'ProductVersion'
             $Code = Get-MsiValue $I.FullName 'ProductCode'
             $Name = Get-MsiValue $I.FullName 'ProductName'
             if (-not $Name)                         { Add FAIL 'The MSI could not be read, so it has not been checked' 'Check the download is complete, and that nothing else has it open.' }
             elseif ($App -and (Test-AppName (Get-Entry $Name $Ver) $App $S.Branch)) { Add PASS "`$AppName matches the MSI product name '$Name'" }
             elseif ($App)                           { Add FAIL "The MSI installs as '$Name', version $Ver, which does not match `$AppName '$App'$(if ($S.Branch) { " and release line $($S.Branch)" })" 'The script would report a good install as failed. Use the full name. Only a version, (x64) and the like may follow it.' }
-            if ($S.InstallArgs -match '^\s*[/-].*=') { Add WARN "`$InstallArgs is $($S.InstallArgs). It starts with a switch, so the script ignores all of it, settings included" 'Keep only the NAME=value parts. The script adds /qn /norestart itself.' }
-            elseif ($S.InstallArgs -match '^\s*[/-]') { Add INFO "`$InstallArgs is $($S.InstallArgs), an .exe switch, so the script ignores it for this .msi. MSI properties such as INSTALLLEVEL=3 can go there" }
-            elseif ($S.InstallArgs)                 { Add INFO "Extra MSI properties: $($S.InstallArgs). The script adds /qn /norestart and writes an MSI log" }
+            if ($S.InstallArgs -match '^\s*[/-].*=') { Add WARN "`$InstallArgs is $ShowIn. It starts with a switch, so the script ignores all of it, settings included" 'Keep only the NAME=value parts. The script adds /qn /norestart itself.' }
+            elseif ($S.InstallArgs -match '^\s*[/-]') { Add INFO "`$InstallArgs is $ShowIn, an .exe switch, so the script ignores it for this .msi. MSI properties such as INSTALLLEVEL=3 can go there" }
+            elseif ($S.InstallArgs)                 { Add INFO "Extra MSI properties: $ShowIn. The script adds /qn /norestart and writes an MSI log" }
 
             if ($S.InstallArgs -match 'TRANSFORMS=') { Add WARN '$InstallArgs sets TRANSFORMS itself' 'Take it out and use the Transform box, or More > Add a transform. The script then gives Windows the full path.' }
             $Mst = if ($S.Transform) { Join-Path $I.DirectoryName $S.Transform }
             if ($Mst -and -not (Test-Path -LiteralPath $Mst)) { Add FAIL "The transform $($S.Transform) is not in the Files folder, so the install would fail" 'Copy the .mst into the Files folder, or press Edit script and clear the Transform box.'; $Mst = $null }
             elseif ($Mst -and (Test-MsiTransform $I.FullName $Mst)) { Add PASS "Applies the transform $($S.Transform)" }
             elseif ($Mst) { Add WARN "The transform $($S.Transform) does not go onto this .msi cleanly" 'It may have been made for another version of the app. Make it again for this .msi, or test the install carefully.' }
+            if ($Mst) { Add WARN "The transform $($S.Transform) can change what the .msi does, and the .msi's signature does not cover it. SHA-256 $((Get-FileHash -LiteralPath $Mst).Hash)" 'Make sure you know who made it.' }
             $Facts = Get-MsiFacts $I.FullName $S.InstallArgs $Mst
+            if ($MsiTrouble.Count -and $Name) { Add WARN "Part of this .msi could not be read, so it has not all been checked: $(($MsiTrouble | Select-Object -Unique) -join ', ')" 'Press Check package again. If it stays, check the download is complete, and that nothing else has it open.' }
             $Off   = $Facts.Features - $Facts.On
             if ($Facts.Features -and -not $Facts.On -and -not $Facts.Picked) { Add FAIL "A silent install of this .msi would install nothing. All $($Facts.Features) of its features are switched off at install level $($Facts.Level)" "Press Edit script and put INSTALLLEVEL=$($Facts.Needs) in the install box. The setup wizard switches them on, a silent install does not. More > Make a transform can then hold it in an .mst." }
             elseif ($Off -gt 0 -and -not $Facts.Picked)                      { Add INFO "$Off of its $($Facts.Features) features $(if ($Off -eq 1) { 'is' } else { 'are' }) off in a silent install. INSTALLLEVEL=$($Facts.Needs) in the install box turns them all on" }
             elseif ($Facts.Features)                                         { Add PASS "A silent install switches on $(if ($Facts.Picked) { 'the features you picked' } elseif ($Facts.Features -eq 1) { 'its one feature' } else { "all $($Facts.Features) features" })" }
-            $Lost = @($Facts.Cabs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $I.DirectoryName $_)) })
+            $Odd  = @($Facts.Cabs | Where-Object { $_ -match '[\\/:]' })
+            if ($Odd) { Add FAIL "This .msi asks for files outside its own folder: $($Odd -join ', ')" 'That is not normal. Do not use it unless the vendor can explain it.' }
+            $Lost = @($Facts.Cabs | Where-Object { $_ -notin $Odd -and -not (Test-Path -LiteralPath (Join-Path $I.DirectoryName $_)) })
             if ($Lost)           { Add FAIL "This .msi needs $($Lost.Count) more file$(if ($Lost.Count -ne 1) { 's' }) beside it in the Files folder: $(($Lost | Select-Object -First 4) -join ', ')$(if ($Lost.Count -gt 4) { '...' })" 'Copy them from the folder the .msi came from. Without them the install fails.' }
             elseif ($Facts.Cabs) { Add PASS "The $($Facts.Cabs.Count) .cab file$(if ($Facts.Cabs.Count -ne 1) { 's' }) this .msi needs $(if ($Facts.Cabs.Count -ne 1) { 'are' } else { 'is' }) beside it" }
             if ($Facts.Loose)    { Add WARN 'This .msi keeps its files in folders beside it, not inside it' 'Copy everything from the folder the .msi came from into the Files folder, or the install fails.' }
@@ -364,9 +401,9 @@ function Test-Script($File) {
             $Name = $Info.Name
             if ($Info.Sure -and $Name -and $App -and -not (Test-AppName (Get-Entry $Name $Ver) $App) -and -not $Here) { Add WARN "`$AppName is '$App' but this installer looks like '$Name'" 'If Add or Remove Programs shows a different name, the script reports a good install as failed. Use the exact name.' }
             if (-not $S.InstallArgs) { Add FAIL '$InstallArgs is blank, so the install would wait for a click that never comes' $(if ($Kind) { "The installer was made with $($Kind.Name). Try $($Kind.Use)" } else { 'Press Edit script, then Look up switch. Or look on the vendor site: /S, /quiet and /VERYSILENT are the common ones.' }) }
-            elseif (-not $Kind)      { Add INFO "Silent switch is $($S.InstallArgs). The installer type was not recognised, so test it by hand" }
-            elseif ($S.InstallArgs -match $Kind.Match) { Add PASS "Silent switch $($S.InstallArgs) is right for this installer ($($Kind.Name))" }
-            else                     { Add WARN "Silent switch $($S.InstallArgs) does not look right for this installer ($($Kind.Name))" "Try $($Kind.Use) (capitals can matter)." }
+            elseif (-not $Kind)      { Add INFO "Silent switch is $ShowIn. The installer type was not recognised, so test it by hand" }
+            elseif ($S.InstallArgs -match $Kind.Match) { Add PASS "Silent switch $ShowIn is right for this installer ($($Kind.Name))" }
+            else                     { Add WARN "Silent switch $ShowIn does not look right for this installer ($($Kind.Name))" "Try $($Kind.Use) (capitals can matter)." }
             if (-not $S.UninstallArgs) { Add WARN '$UninstallArgs is blank, so the uninstall only works if the app has its own silent command' 'Set the silent switch for the uninstaller.' }
             if ($S.Transform) { Add INFO "`$Transform is $($S.Transform), but a transform only works with an .msi, so the script ignores it" }
             $Sfx = Get-SelfExtractor $I.FullName
@@ -375,24 +412,48 @@ function Test-Script($File) {
         else { Add FAIL "The installer must be an .exe or .msi, not $($I.Extension)" 'Unzip it first if it is a .zip.' }
         $Hash = (Get-FileHash -LiteralPath $I.FullName).Hash
         Add INFO "SHA-256 $Hash"
+        $Kept = Join-Path (Split-Path $Folder) 'Source\SHA-256.txt'
+        if ((Test-Standard) -and (Test-Path -LiteralPath $Kept)) {
+            $First, $Named = "$(Get-Content -LiteralPath $Kept -TotalCount 1 -Encoding UTF8)" -split '\s+', 2
+            if ($Named -eq $I.Name -and $First -ne $Hash) { Add FAIL 'The installer is not the one this package was made with. Its SHA-256 is different from the one in the Source folder' 'If you changed it on purpose, press More, then Update to a new version. If not, find out who did.' }
+            elseif ($Named -ne $I.Name) { Add WARN "The installer is $($I.Name), but this package was made with $Named, so its SHA-256 could not be compared" 'If you changed it on purpose, press More, then Update to a new version.' }
+        }
     }
 
-    if ((Hide-Secret $S.InstallArgs) -ne "$($S.InstallArgs)") { Add WARN '$InstallArgs looks like it holds a password or licence key' 'It is kept out of the logs and this report, but anyone with the package can read it. Use a transform or a key made for deployment if the vendor has one.' }
+    $Known = if (Test-Standard) { Read-Hash (Split-Path $Folder) } else { @{} }
+    $Top   = "$Folder\Files\"
+    $Every = @(Get-ChildItem -LiteralPath "$Folder\Files" -Recurse -File -Force -ErrorAction SilentlyContinue)
+    foreach ($More in $Every | Where-Object { $_.FullName -ne $I.FullName }) {    # prerequisites and everything else that goes on the PC, in folders too
+        $Leaf = $More.FullName.Substring($Top.Length)
+        $Was  = $Known[$Leaf]
+        $Runs = $More.Extension -in '.exe', '.msi', '.msu', '.msp', '.dll', '.ps1', '.psm1', '.cmd', '.bat', '.vbs', '.js', '.cab', '.appx', '.msix', '.msixbundle', '.appxbundle'
+        if (-not $Was -and -not $Runs) { continue }
+        $Is   = (Get-FileHash -LiteralPath $More.FullName).Hash
+        if ($Was -and $Was -ne $Is) { Add FAIL "$Leaf is not the file that was added to this package. Its SHA-256 is different from the one in the Source folder" 'If you changed it on purpose, add it again in Edit script. If not, find out who did.'; continue }
+        $Status = if ($Runs) { "$((Get-AuthenticodeSignature -LiteralPath $More.FullName).Status)" }
+        if     ($Status -eq 'HashMismatch') { Add FAIL "$Leaf has been changed since it was signed" 'Do not deploy it. Download it again from the vendor.' }
+        elseif ($Was)                       { Add PASS "$Leaf is the file that was added to this package" }
+        elseif ($Status -ne 'Valid' -and $More.Extension -in '.exe', '.msi', '.msu', '.msp') { Add WARN "$Leaf has no valid digital signature. SHA-256 $Is" 'Make sure it came from the vendor.' }
+    }
+    if ($Test = @($Known.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Top $_)) })) { Add INFO "Added to this package before, but not in the Files folder now: $($Test -join ', ')" }
+    if ((Hide-Secret $S.InstallArgs) -ne "$($S.InstallArgs)") { Add WARN '$InstallArgs looks like it holds a password or licence key' 'Every value is hidden in the logs and this report unless it is known to be harmless, but anyone with the package can read it. Use a key made for deployment if the vendor has one. A transform does not hide it.' }
 
     # ---- The commands, the same way the script puts them together ----
     $script:Group = 'What the script will run'
     if ($I.Extension -eq '.msi') {
         $Log   = [bool](Select-String -LiteralPath $File.FullName -SimpleMatch '/l*v' -Quiet)    # older scripts have no MSI log and take no settings
-        $Parts = "msiexec.exe /i `"Files\$($I.Name)`"", $(if ($S.Transform) { "TRANSFORMS=`"Files\$($S.Transform)`"" }), $(if ($Log -and $S.InstallArgs -notmatch '^\s*[/-]') { $S.InstallArgs }), '/qn /norestart', $(if ($Log) { "$(if ((Hide-Secret $S.InstallArgs) -ne "$($S.InstallArgs)") { '/le' } else { '/l*v' }) `"C:\Windows\Logs\Software\$($App -replace '\W', '_')_msi.log`"" })
+        $Extra = if ($Log -and $S.InstallArgs -notmatch '^\s*[/-]') { [string]$S.InstallArgs }
+        $Plain = $S.FullMsiLog -or (-not $S.Transform -and (Hide-Value $Extra) -eq "$Extra")    # the same test the script makes
+        $Parts = "msiexec.exe /i `"Files\$($I.Name)`"", $(if ($S.Transform) { "TRANSFORMS=`"Files\$($S.Transform)`"" }), (Hide-Value $Extra), '/qn /norestart', $(if ($Log -and $Plain) { "/l*v `"C:\Windows\Logs\Software\$($App -replace '\W', '_')_msi.log`"" })
+        if ($Log -and -not $Plain) { Add INFO 'No .msi log is written, because there is a transform or a setting whose value is hidden in logs. Windows could write a key there. To find out why an install fails, tick Always write the full .msi log while you test' }
         Add INFO "Install: $(($Parts | Where-Object { $_ }) -join ' ')"
         if ($Code) { Add INFO "Uninstall: msiexec.exe /x $Code /qn /norestart" }
     }
     elseif ($I.Extension -eq '.exe') {
-        Add INFO "Install: `"Files\$($I.Name)`" $($S.InstallArgs)".Trim()
-        Add INFO "Uninstall: $(if ($S.UninstallArgs) { "the app's own uninstaller, with $($S.UninstallArgs)" } else { "the app's own silent uninstall command" })"
+        Add INFO "Install: `"Files\$($I.Name)`" $ShowIn".Trim()
+        Add INFO "Uninstall: $(if ($S.UninstallArgs) { "the app's own uninstaller, with $ShowUn" } else { "the app's own silent uninstall command" })"
     }
-    if ($I -and $S.RemoveOld -and $S.Version) { Add INFO "Any older $App is uninstalled first" }
-    elseif ($I -and $S.RemoveOld) { Add WARN "`$RemoveOld is on but `$Version is blank, so no older $App is removed first" 'Set $Version to the version you are deploying.' }
+    if ($I -and $S.RemoveOld) { Add INFO "Any older $App is uninstalled first" }
 
     # ---- Version ----
     $script:Group = 'Version'
@@ -418,8 +479,9 @@ function Test-Script($File) {
     if ($I -and $Other -and -not $S.RemoveOld) { Add WARN "'$($Other.DisplayName)' on this PC came from an $(if ($IsMsi) { '.exe' } else { '.msi' }), so this $($I.Extension) will not replace it and both could be listed" $(if ($IsMsi) { 'Set $RemoveOld to $true, and $UninstallArgs to the silent switch of the old version, often /S.' } else { 'Set $RemoveOld to $true.' }) }
     elseif ($S.RemoveOld -and $IsMsi -and -not $S.UninstallArgs -and -not $Other) { Add INFO 'Removes older versions first. If some PCs have an .exe version, set $UninstallArgs to its silent switch too' }
     elseif ($S.RemoveOld -and $IsMsi -and -not $S.UninstallArgs) { Add WARN '$UninstallArgs is blank, so an old .exe version can only be removed if it has its own silent command' 'Set it to the silent switch of the old version, often /S.' }
-    elseif ($S.RemoveOld -and $Other) { Add PASS "Removes older versions first, including '$($Other.DisplayName)' on this PC, which came from an $(if ($IsMsi) { ".exe (silent switch $($S.UninstallArgs))" } else { '.msi' })" }
+    elseif ($S.RemoveOld -and $Other) { Add PASS "Removes older versions first, including '$($Other.DisplayName)' on this PC, which came from an $(if ($IsMsi) { ".exe (silent switch $ShowUn)" } else { '.msi' })" }
     elseif ($S.RemoveOld) { Add PASS 'Removes older versions first' }
+    if ($S.TrustOpenFolder) { Add WARN '$TrustOpenFolder is on, so an uninstaller that ordinary users can change will run as System' 'A user could swap it for their own program and become an administrator. Fix the permissions on the app folder and turn this off.' }
 
     $PerUser = @(Get-ItemProperty 'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { Test-AppName $_ $App $S.Branch })
     if ($PerUser) { Add WARN "'$($PerUser[0].DisplayName)' is also installed on this PC just for one user, and this package will not remove it" 'Scanners still flag per-user installs. Press More, then Make per-user removal scripts.' }
@@ -431,13 +493,13 @@ function Test-Script($File) {
     elseif ($Apps -match '\.exe$') { Add FAIL '$CloseApps has .exe on the end, so the app would never be found or closed' 'Use the name only: vlc, not vlc.exe.' }
     else                           { Add PASS "Closes $($Apps -join ', ')" }
 
+    if ($S.FullMsiLog) { Add WARN '$FullMsiLog is on, so the full .msi log is always written' 'It can hold keys and passwords. Only administrators can read it, but turn this off before you deploy.' }
     $Bad = @('WarnSeconds', 'DoneSeconds', 'MaxDefers', 'MaxMissed' | Where-Object { $S.ContainsKey($_) -and ($S[$_] -isnot [int] -or $S[$_] -lt 0) })
     foreach ($N in $Bad) { Add FAIL "`$$N must be a whole number, 0 or more" 'Take off any quotes or decimals.' }
     if (-not $Bad) {
         if ($S.WarnSeconds -gt 2700)                          { Add WARN "The warning stays up for $([Math]::Round($S.WarnSeconds / 60)) minutes. Intune stops an install after 60 minutes by default" 'Lower $WarnSeconds, or raise the installation time in Intune.' }
         elseif ($S.MaxDefers -gt 0 -and $S.WarnSeconds -eq 0) { Add WARN '$WarnSeconds is 0, so there is no warning window and the user can never defer' 'Set $WarnSeconds to 900, or $MaxDefers to 0.' }
         elseif ($S.WarnSeconds)                               { Add PASS "Warns for $([Math]::Round($S.WarnSeconds / 60, 1)) minutes with $([int]$S.MaxDefers) deferrals" }
-        if ($S.MaxMissed -gt 0 -and $S.WarnSeconds -gt 0)     { Add INFO "If nobody answers $($S.MaxMissed) warnings, the app is closed anyway and unsaved work is lost" }
     }
     if ($S.Logo) {
         $Logo = Get-Item -LiteralPath "$Folder\$($S.Logo)" -ErrorAction SilentlyContinue
@@ -458,6 +520,8 @@ function Test-Script($File) {
     foreach ($Cmd in $Ast.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true)) {
         $Name = $Cmd.GetCommandName()
         if ($Name -in 'Read-Host', 'Pause', 'Out-GridView', 'Get-Credential')    { Add FAIL "Line $($Cmd.Extent.StartLineNumber) uses $Name, which waits for someone to answer" 'Nobody can see it when Intune runs the script. Take it out.' }
+        if ($Name -eq 'Remove-Item' -and "$($Cmd.Extent)" -match '-Recurse' -and "$($Cmd.Extent)" -match 'ProgramData|\\Users\\') { Add WARN "Line $($Cmd.Extent.StartLineNumber) deletes a folder that ordinary users may be able to change, and this runs as System" "Use Remove-Folder 'C:\ProgramData\App' instead. It checks who can change the folders above, and moves the folder away before deleting it." }
+        if ($Name -in 'Copy-Item', 'Move-Item', 'New-Item', 'Set-Content' -and "$($Cmd.Extent)" -match "['`"][A-Za-z]:\\(ProgramData|Users)\\") { Add WARN "Line $($Cmd.Extent.StartLineNumber) writes to a folder that ordinary users may be able to change, and this runs as System" "Use Copy-ToFolder or Copy-ToUsers instead. In Edit script, take the old lines out and add the step again." }
         if ($Name -in 'Restart-Computer', 'Stop-Computer', 'shutdown', 'shutdown.exe') { Add FAIL "Line $($Cmd.Extent.StartLineNumber) uses $Name, which restarts the PC with no warning" 'Take it out. Exit code 3010 lets Intune handle the restart.' }
     }
     foreach ($T in $Tokens) {
@@ -475,6 +539,10 @@ function Test-Script($File) {
     }
     if ($Rows.Count -eq $Before) { Add PASS 'Nothing that would hang, restart the PC or go missing' }
 
+    foreach ($Pair in @('Old versions', 'Test-Open', 'Make old version remediation'), @('Per-user copies', 'Hide-Value', 'Make per-user removal scripts')) {
+        $Fixer = Join-Path (Split-Path $Folder) "Remediation\$($Pair[0])\Remediate.ps1"
+        if ((Test-Standard) -and (Test-Path -LiteralPath $Fixer) -and -not ([IO.File]::ReadAllText((Get-Item -LiteralPath $Fixer).FullName) -replace '\s+').Contains(($Shared[$Pair[1]] -replace '\s+'))) { Add WARN "The scripts in Remediation\$($Pair[0]) were made by an older Studio, without the latest safety fixes" "Press More, then $($Pair[2]), and upload them to Intune again." }
+    }
     Test-Detection $App "$($S.Version)" "$($S.Branch)" $Remove (Test-Current $Ast)
 
     # ---- For Intune ----
@@ -518,6 +586,35 @@ function Test-Detection($App, $Version, $Branch, $Remove, $Current) {    # Detec
     elseif (-not $Remove -and $Version -and $Version -notin $Words) { Add FAIL "Detect.ps1 does not look for version $Version, so Intune would report the wrong result" $Fix }
     elseif ($Branch -and $Branch -notin $Words) { Add FAIL "Detect.ps1 does not keep to the $Branch release line" $Fix }
     else { Add PASS 'Detect.ps1 matches the script' }
+}
+
+function Read-Hash($Root) {    # the SHA-256 of each file Studio put in Files, by name. The first line of the file is the installer, which is checked on its own
+    $Known = @{}
+    $File  = Join-Path (Join-Path $Root 'Source') 'SHA-256.txt'
+    if (Test-Path -LiteralPath $File) { Get-Content -LiteralPath $File -Encoding UTF8 | Select-Object -Skip 1 | ForEach-Object { if ($_ -match '^([0-9A-Fa-f]{64})\s+(\S.*)$') { $Known[$Matches[2]] = $Matches[1] } } }
+    $Known
+}
+
+function Save-Hash($Root, $New) {    # adds to that list. $New = name and SHA-256
+    $File = Join-Path (Join-Path $Root 'Source') 'SHA-256.txt'
+    if (-not (Test-Path -LiteralPath (Split-Path $File))) { return }
+    $Known = Read-Hash $Root
+    foreach ($Name in $New.Keys) { $Known[$Name] = $New[$Name] }
+    $First = if (Test-Path -LiteralPath $File) { "$(Get-Content -LiteralPath $File -TotalCount 1 -Encoding UTF8)" } else { '' }    # blank for a removal package
+    Set-Content -LiteralPath $File (@($First) + @($Known.Keys | Sort-Object | ForEach-Object { "$($Known[$_])  $_" })) -Encoding UTF8
+}
+
+function Get-Hash($Path) {    # name and SHA-256 of a file, or of every file in a folder, named as it will be in Files
+    $Out  = @{}
+    $Base = (Split-Path $Path).TrimEnd('\', '/').Length + 1
+    $All  = if (Test-Path -LiteralPath $Path -PathType Leaf) { Get-Item -LiteralPath $Path -Force } else { Get-ChildItem -LiteralPath $Path -Recurse -File -Force }
+    foreach ($One in $All) { $Out[$One.FullName.Substring($Base)] = (Get-FileHash -LiteralPath $One.FullName).Hash }
+    $Out
+}
+
+function Test-Shared($Path) {    # true if someone other than you, Windows and administrators can change this file or a folder above it, or it could not be checked
+    . ([scriptblock]::Create($Shared['Test-Open']))
+    Test-Open $Path -Also "$([Security.Principal.WindowsIdentity]::GetCurrent().User)"
 }
 
 function Get-PackageFile {    # everything in the package folder except Studio itself
@@ -600,7 +697,7 @@ function Show-App($When) {             # lists what Add or Remove Programs says
 function Say($Good, $Yes, $No) { if ($Good) { Write-Host $Yes -ForegroundColor Green } else { Write-Host $No -ForegroundColor Red } }
 function Step($Mode) {
     Write-Host "`n$Mode..." -ForegroundColor Cyan
-    powershell.exe -ExecutionPolicy Bypass -File '@@SCRIPT@@' -Mode $Mode @@SILENT@@
+    powershell.exe -ExecutionPolicy Bypass -File @@SCRIPT@@ -Mode $Mode @@SILENT@@
     Say ($LASTEXITCODE -in 0, 1641, 3010) "$Mode worked (exit code $LASTEXITCODE)" "$Mode failed (exit code $LASTEXITCODE)"
 }
 function Test-Detect {    # the script Intune will use
@@ -612,7 +709,7 @@ function Test-Detect {    # the script Intune will use
 Write-Host "`nLogs are in C:\Windows\Logs\Software. Close the Sandbox when you are done." -ForegroundColor Cyan
 '@
 
-function New-SandboxTest($Old, $OldArgs) {    # returns the .wsb file to open. $Old = an older installer to put on first
+function New-SandboxTest($Old, $OldArgs, $Online) {    # returns the .wsb file to open. $Old = an older installer to put on first
     $Temp = New-TempFolder
     Copy-Package (Join-Path $Temp 'Package')
     if ($Pack.Remove -or $Pack.Version) { Set-Content (Join-Path $Temp 'Detect.ps1') $(if ($Pack.Remove) { Get-DetectText $Pack.App '' $Pack.Set.Branch -Gone } else { Get-DetectText $Pack.App $Pack.Version $Pack.Set.Branch }) -Encoding UTF8 }
@@ -630,11 +727,13 @@ function New-SandboxTest($Old, $OldArgs) {    # returns the .wsb file to open. $
         $Steps += 'Step Install', "Show-App 'After your package'", "Say (`$Listed -eq 1) 'PASS - one version is listed' 'FAIL - there should be exactly one version listed'", 'Test-Detect',
                   '$null = Read-Host "`nHave a look at the app, then press Enter to test the uninstall"', 'Step Uninstall', "Show-App 'After the uninstall'", "Say (`$Listed -eq 0) 'PASS - it has gone' 'FAIL - it is still there'"
     }
-    $Test = $SandboxTest.Replace('@@STEPS@@', ($Steps -join "`r`n")).Replace('@@SILENT@@', $(if ($Pack.Silent) { '-Silent' })).Replace('@@SCRIPT@@', $Pack.Script.Replace("'", "''")).Replace('@@MATCHING@@', $Shared['Test-AppName']).Replace('@@APP@@', (Quote $Pack.App)).Replace('@@BRANCH@@', (Quote $Pack.Set.Branch))
+    $Test = Fill $SandboxTest @{ '@@STEPS@@' = $Steps -join "`r`n"; '@@SILENT@@' = $(if ($Pack.Silent) { '-Silent' }); '@@SCRIPT@@' = Quote $Pack.Script; '@@MATCHING@@' = $Shared['Test-AppName']; '@@APP@@' = Quote $Pack.App; '@@BRANCH@@' = Quote $Pack.Set.Branch }
     Set-Content (Join-Path $Temp 'Test.ps1') $Test -Encoding UTF8
     $File = Join-Path $Temp 'Test.wsb'
     [IO.File]::WriteAllText($File, @"
 <Configuration>
+  <Networking>$(if ($Online) { 'Default' } else { 'Disable' })</Networking>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
   <MappedFolders><MappedFolder><HostFolder>$([Security.SecurityElement]::Escape($Temp))</HostFolder><SandboxFolder>C:\MERO</SandboxFolder><ReadOnly>true</ReadOnly></MappedFolder></MappedFolders>
   <LogonCommand><Command>cmd.exe /c start powershell.exe -NoExit -ExecutionPolicy Bypass -File C:\MERO\Test.ps1</Command></LogonCommand>
 </Configuration>
@@ -653,9 +752,7 @@ function Get-InstallerInfo($File) {    # name, vendor, version and process, from
     $Short = if ($File.BaseName -match '^(7z|[A-Za-z]+)') { $Matches[1] -replace '(setup|installer|install)$' }
 
     # The list of known apps, then the same app installed on this PC
-    $List  = Join-Path $PSScriptRoot 'Known apps.csv'
-    $Known = if (Test-Path -LiteralPath $List) { Import-Csv -LiteralPath $List } else { @() }
-    $Known = $Known | Where-Object { $_.File -eq $Short } | Select-Object -First 1
+    $Known = $(try { Import-Csv (Join-Path $PSScriptRoot 'Known apps.csv') -ErrorAction Stop } catch { }) | Where-Object { $_.File -eq $Short } | Select-Object -First 1
     $Plain = "$($Info.Name)".Trim() -replace '\s*\((x64|x86|64-bit|32-bit).*$' -replace '\s+v?\d+(\.\d+)+.*$'    # without the version
     $Look  = if ($Plain) { '^' + [regex]::Escape($Plain) } elseif ($Short.Length -ge 3) { "\b$Short\b" }
     $Here  = if ($Look) {
@@ -693,9 +790,8 @@ function Get-Suggestion($Path) {    # the settings for a new package
     $File = Get-Item -LiteralPath $Path
     $Info = Get-InstallerInfo $File
     $Msts = @(if ($File.Extension -eq '.msi') { Get-ChildItem -LiteralPath $File.DirectoryName -Filter '*.mst' })
-    if ($Msts.Count -eq 1) { $Info.MsiArgs = '' }    # its settings win, so do not put others over them
     if ($File.Extension -eq '.msi' -and -not $Info.MsiArgs) {    # an .msi whose features are all off needs a level to install anything
-        $Facts = Get-MsiFacts $Path '' $(if ($Msts.Count -eq 1) { $Msts[0].FullName })
+        $Facts = Get-MsiFacts $Path '' ''
         if ($Facts.Features -and -not $Facts.On -and -not $Facts.Picked) { $Info.MsiArgs = "INSTALLLEVEL=$($Facts.Needs)" }
     }
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()    # let go of the .msi and .mst
@@ -711,21 +807,23 @@ function Get-Suggestion($Path) {    # the settings for a new package
         InstallArgs   = if ($File.Extension -eq '.msi') { "$($Info.MsiArgs)" } elseif ($Info.InstallArgs) { "$($Info.InstallArgs)" } else { "$($Kind.Use)" }    # Known apps.csv first, then the installer type
         UninstallArgs = if ($Info.UninstallArgs) { $Info.UninstallArgs } else { "$($Kind.Use -replace '/s /v"/qn"', '/s')" }
         RemoveOld     = if ($Line) { 'No' } else { 'Yes' }    # a leftover old version is what scanners keep flagging, but runtimes look after their own
-        Transform     = if ($Msts.Count -eq 1) { $Msts[0].Name } else { '' }    # the one .mst beside the .msi
+        Transform     = ''
+        Beside        = $Msts.Name -join ', '    # .mst files beside the .msi. Not used unless asked for, because one can change what a signed .msi does
         CloseApps     = "$($Info.CloseApps)"
     }
 }
 
 function Assert-Setting($Set) {    # stops before anything is made with a version or release line that would never match
+    foreach ($Key in $Set.Keys) { if ("$($Set[$Key])" -match '[\x00-\x1F]') { throw "$Key has a line break or another hidden character in it. Type it again by hand." } }
     if ($Set.ContainsKey('Version') -and -not (Test-Version "$($Set.Version)".Trim())) { throw "'$($Set.Version)' is not a version number. It needs two to four numbers and nothing else, like 3.0 or 3.0.24." }
     if (-not (Test-Branch "$($Set.Branch)".Trim())) { throw "'$($Set.Branch)' is not a release line. Use the start of the version, such as 8.0 or 8.0 x64, or leave it blank." }
-    if ("$($Set.RemoveOld)" -like 'y*' -and -not "$($Set.Branch)".Trim() -and (Get-Branch "$($Set.AppName)" '1.0' 'x64')) { throw "$($Set.AppName) can have several versions side by side, and this would remove every older one. Set the release line, such as 8.0 x64, or answer No to removing older versions." }
+    if ("$($Set.RemoveOld)" -like 'y*' -and -not "$($Set.Branch)".Trim() -and (Get-Branch "$($Set.AppName)" '1.0' 'x64')) { throw "$($Set.AppName) can have several versions side by side, and this would remove every older one. Set the release line, such as 8.0 x64, or set Remove older versions to No." }
 }
 
-function Plain($Text) { "$Text" -replace '<#|#>' -replace '\s+', ' ' }    # safe to put in a comment
+function Plain($Text) { "$Text" -replace '[<>]' -replace '\s+', ' ' }    # safe to put in a comment
 
 function Get-DetectText($App, $Version, $Branch, [switch]$Gone) {
-    $(if ($Gone) { $DetectGone } else { $Detect }).Replace('@@NAME@@', (Plain $App)).Replace('@@MATCHING@@', $Matching).Replace('@@APP@@', (Quote $App)).Replace('@@VERSION@@', (Quote $Version)).Replace('@@BRANCH@@', (Quote $Branch))
+    Fill $(if ($Gone) { $DetectGone } else { $Detect }) @{ '@@NAME@@' = Plain $App; '@@MATCHING@@' = $Matching; '@@APP@@' = Quote $App; '@@VERSION@@' = Quote $Version; '@@BRANCH@@' = Quote $Branch }
 }
 
 function New-Package($Path, $Set, $In) {    # makes the standard folders and returns the Package one
@@ -747,24 +845,19 @@ function New-Package($Path, $Set, $In) {    # makes the standard folders and ret
     $Set.Transform = if ($MstFrom) { Split-Path $MstFrom -Leaf } else { '' }
     $Template = $PSScriptRoot
     $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1'))
-    $Text = $Text.Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('INSTALLER', $File.Name).Replace('MERO-Deploy-App', "MERO-Deploy-$Slug").Replace('APPNAME', (Plain $Set.AppName))    # the name goes in last, so a word in it is never swapped
-    foreach ($Key in 'AppName', 'Version', 'Branch', 'InstallArgs', 'UninstallArgs', 'CloseApps', 'Installer', 'Transform') {
-        $Value = if ($Key -eq 'Installer') { $File.Name } else { "$($Set[$Key])".Trim() }
-        $Value = Quote $Value
-        if ($Key -eq 'CloseApps') { $Value = $Value -replace '\.exe\b' -replace '\s*,\s*', "','" }
-        $Text = $Text -replace "(?m)^(\`$$Key\s*= )'[^']*'\s*#", ('$1' + $Value.PadRight(21).Replace('$', '$$') + ' #')
-    }
-    if ($Set.RemoveOld -like 'y*') { $Text = $Text -replace '(?m)^(\$RemoveOld\s*= )\$false', '$1$$true ' }
-    $Text = Set-Developer $Text $Set.Developer
-    [void](Get-ScriptLine $Text)    # stops here if there is a mistake in it
-    Set-Content -LiteralPath (Join-Path $New "MERO-Deploy-$Slug.ps1") $Text -Encoding UTF8 -NoNewline
+    $Text = $Text.Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('MERO-Deploy-App', "MERO-Deploy-$Slug").Replace('INSTALLER', $File.Name).Replace('APPNAME', (Plain $Set.AppName))    # the app name last, in case it has one of the other words in it
+    $Script = Join-Path $New "MERO-Deploy-$Slug.ps1"
+    [IO.File]::WriteAllText($Script, $Text, (New-Object Text.UTF8Encoding $true))
+    $Close = @("$($Set.CloseApps)" -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ } | ForEach-Object { Quote $_ }) -join ','
+    Write-Script $Script @{ AppName = Quote $Set.AppName; Version = Quote $Set.Version; Branch = Quote $Set.Branch; InstallArgs = Quote $Set.InstallArgs; UninstallArgs = Quote $Set.UninstallArgs; Installer = Quote $File.Name; Transform = Quote $Set.Transform
+                            CloseApps = $(if ($Close) { $Close } else { "''" }); RemoveOld = $(if ($Set.RemoveOld -like 'y*') { '$true' } else { '$false' }); Developer = $Set.Developer }
     Set-Content -LiteralPath (Join-Path $Root 'Detection\Detect.ps1') (Get-DetectText $Set.AppName $Set.Version $Set.Branch) -Encoding UTF8
     Copy-Item -LiteralPath $Path (Join-Path $New 'Files')
-    if ($File.Extension -eq '.msi') { foreach ($Cab in (Get-MsiFacts $Path).Cabs) { Copy-Item -LiteralPath (Join-Path $File.DirectoryName $Cab) (Join-Path $New 'Files') -ErrorAction SilentlyContinue } }    # the .cab files it needs beside it
+    if ($File.Extension -eq '.msi') { foreach ($Cab in (Get-MsiFacts $Path).Cabs | Where-Object { $_ -notmatch '[\\/:]' }) { Copy-Item -LiteralPath (Join-Path $File.DirectoryName $Cab) (Join-Path $New 'Files') -ErrorAction SilentlyContinue } }    # the .cab files it needs beside it
     if ($MstFrom) { Copy-Item -LiteralPath $MstFrom (Join-Path $New 'Files') -ErrorAction SilentlyContinue }
     if ((Get-AuthenticodeSignature -LiteralPath $Path).Status -eq 'Valid') { Unblock-File -LiteralPath (Join-Path (Join-Path $New 'Files') $File.Name) -ErrorAction SilentlyContinue }    # signed, so clear the 'downloaded' mark that can hang an install
     Copy-Item -LiteralPath $Path (Join-Path $Root 'Source')
-    Set-Content -LiteralPath (Join-Path $Root 'Source\SHA-256.txt') "$((Get-FileHash -LiteralPath $Path).Hash)  $($File.Name)"
+    Set-Content -LiteralPath (Join-Path $Root 'Source\SHA-256.txt') "$((Get-FileHash -LiteralPath $Path).Hash)  $($File.Name)" -Encoding UTF8
     Copy-Item (Get-CompanyLogo (Join-Path $Template 'Logo.png')) (Join-Path $New 'Logo.png')    # the user sees your logo if you have added one
     [void](New-RunFile $New)
     $New
@@ -773,18 +866,21 @@ function New-Package($Path, $Set, $In) {    # makes the standard folders and ret
 $RunFile = @'
 @echo off
 rem MERO Deploy: double-click to @@WORD@@ @@APPNAME@@ on THIS PC, as administrator.
+set "NoDefaultCurrentDirectoryInExePath=1"
+set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 rem For testing. It is not wrapped. Intune runs the script as System, so test there too.
 chcp 65001 >nul
 title MERO Deploy - @@WORD@@ @@APPNAME@@
 fltmc >nul 2>&1 && goto run
 rem Not running as administrator yet, so ask for it
 set "ME=%~f0"
-powershell.exe -NoProfile -Command "Start-Process -FilePath $env:ME -Verb RunAs"
+"%PS%" -NoProfile -Command "Start-Process -FilePath $env:ME -Verb RunAs"
 exit /b
 
 :run
 pushd "%~dp0@@FOLDER@@"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "@@SCRIPT@@" -Mode @@MODE@@
+set "NoDefaultCurrentDirectoryInExePath="
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "@@SCRIPT@@" -Mode @@MODE@@
 set "CODE=%errorlevel%"
 popd
 echo.
@@ -801,7 +897,7 @@ pause
 function New-RunFile($Path) {    # Install.cmd and Uninstall.cmd beside a package folder, to double-click
     $Script = (Get-ChildItem -LiteralPath $Path -Filter 'MERO-Deploy-*.ps1' | Where-Object { $_.Name -notin $Own } | Select-Object -First 1)
     $Text   = [IO.File]::ReadAllText($Script.FullName)
-    $App    = if ($Text -match "(?m)^\`$AppName\s*=\s*'((?:[^']|'')*)'") { $Matches[1].Replace("''", "'") -replace '[&|<>^%!"]' } else { 'the app' }
+    $App    = if ($Text -match "(?m)^\`$AppName\s*=\s*'((?:[^']|'')*)'") { $Matches[1].Replace("''", "'") -replace '[&|<>^%!"]|@@' -replace '\s+', ' ' } else { 'the app' }
     $Leaf   = Split-Path $Path -Leaf
     $Extra  = if ($Leaf -eq 'Package') { '' } else { " $Leaf" }    # keeps the names apart when packages share a folder
     $Modes  = if ($Text -match '(?m)^\$RemoveOnly\s*=\s*\$true') { @('Uninstall') } else { 'Install', 'Uninstall' }
@@ -828,6 +924,20 @@ function Get-RawEdit($Text) {    # lines changed outside the settings and the fo
     , $Diff
 }
 
+function Copy-Custom($New, [switch]$NoFiles) {    # your settings and own steps from the open package, put into a new one
+    $Lines   = Get-ScriptLine ([IO.File]::ReadAllText((Join-Path $Folder $Pack.Script)))
+    $OldData = Read-Script (Join-Path $Folder $Pack.Script)
+    $Keep = @{}
+    foreach ($Name in 'WarnSeconds', 'DoneSeconds', 'MaxDefers', 'MaxMissed', 'TrustOpenFolder', 'WaitMinutes', 'DeferCode', 'Logo', 'WindowTitle', 'OkCodes') { if ($Lines.ContainsKey($Name)) { $Keep[$Name] = "$($Lines[$Name])" } }
+    foreach ($Name in $Slots) { if ($OldData.ContainsKey($Name)) { $Keep[$Name] = $OldData[$Name] } }
+    Write-Script (Get-ChildItem -LiteralPath $New -Filter 'MERO-Deploy-*.ps1').FullName $Keep
+    if ($NoFiles) { return }
+    Get-ChildItem -LiteralPath (Join-Path $Folder 'Files') -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName (Join-Path $New 'Files') -Recurse -Force }
+    $Known = Read-Hash (Split-Path $Folder)
+    if ((Test-Standard) -and $Known.Count) { Save-Hash (Split-Path $New) $Known }
+    if (Test-Path -LiteralPath (Join-Path $Folder 'Logo.png')) { Copy-Item -LiteralPath (Join-Path $Folder 'Logo.png') $New -Force }
+}
+
 function Update-Package($Path, $Set) {    # a new version of the open package, with everything you changed carried over
     $OldFolder = $Folder
     $OldRoot   = if (Test-Standard) { Split-Path $Folder } else { $Folder }
@@ -836,14 +946,14 @@ function Update-Package($Path, $Set) {    # a new version of the open package, w
     $OldData   = Read-Script (Join-Path $Folder $Pack.Script)
     $New       = New-Package $Path $Set (Split-Path $OldRoot)
 
-    $Keep = @{}
-    foreach ($Name in 'WarnSeconds', 'DoneSeconds', 'MaxDefers', 'MaxMissed', 'WaitMinutes', 'DeferCode', 'Logo', 'WindowTitle', 'OkCodes') { if ($Lines.ContainsKey($Name)) { $Keep[$Name] = "$($Lines[$Name])" } }
-    foreach ($Name in $Slots) { if ($OldData.ContainsKey($Name)) { $Keep[$Name] = $OldData[$Name] } }
-    Write-Script (Get-ChildItem -LiteralPath $New -Filter 'MERO-Deploy-*.ps1').FullName $Keep
+    Copy-Custom $New -NoFiles
 
     $Main = @($Pack.Installer.Name) + @(if ($Pack.Installer.Extension -eq '.msi') { (Get-MsiFacts $Pack.Installer.FullName).Cabs }) + @(Get-ChildItem -LiteralPath (Join-Path $OldFolder 'Files') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Pack.Set.Installer -or $_.Name -like $Pack.Set.Installer } | ForEach-Object { $_.Name })
     Get-ChildItem -LiteralPath (Join-Path $OldFolder 'Files') -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $Main -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $New 'Files') $_.Name)) } | ForEach-Object { Copy-Item -LiteralPath $_.FullName (Join-Path $New 'Files') -Recurse -Force }    # prerequisites and config files, but not over the new installer's own files
     Get-ChildItem -LiteralPath $OldFolder | Where-Object { $_.Name -ne 'Files' -and $_.Name -notlike 'MERO-Deploy-*.ps1' -and $_.Name -notin $Own -and $_.Name -ne 'Template' -and $_.Extension -notin $Junk } | ForEach-Object { Copy-Item -LiteralPath $_.FullName $New -Recurse -Force }    # logo and anything else you added
+    $Known = Read-Hash $OldRoot
+    foreach ($Name in @($Known.Keys)) { if ($Name -in $Main -or -not (Test-Path -LiteralPath (Join-Path (Join-Path $New 'Files') $Name))) { $Known.Remove($Name) } }
+    if ($Known.Count) { Save-Hash (Split-Path $New) $Known }    # the SHA-256 from when each was added, not from now, so a change made since still shows
     $Recipe = Join-Path (Join-Path $OldRoot 'Docs') 'Recipe.json'
     if (Test-Path -LiteralPath $Recipe) { Copy-Item -LiteralPath $Recipe (Join-Path (Split-Path $New) 'Docs') }
     $New
@@ -858,10 +968,10 @@ function New-RemovalPackage($Set, $In) {    # the same script, switched to only 
     while (Test-Path -LiteralPath (Join-Path $In "$Name$Rev")) { $Rev++ }
     $Root = Join-Path $In "$Name$Rev"
     $New  = Join-Path $Root 'Package'
-    foreach ($Dir in 'Package', 'Source', 'Detection', 'Output', 'Docs') { New-Item (Join-Path $Root $Dir) -ItemType Directory -Force | Out-Null }
+    foreach ($Dir in 'Package\Files', 'Source', 'Detection', 'Output', 'Docs') { New-Item (Join-Path $Root $Dir) -ItemType Directory -Force | Out-Null }
     $Template = $PSScriptRoot
     $File = Join-Path $New "MERO-Deploy-Remove$Slug.ps1"
-    $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1')).Replace('Installs or uninstalls APPNAME.', 'Takes APPNAME off the PC.').Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('INSTALLER', '(none needed)').Replace('MERO-Deploy-App', "MERO-Deploy-Remove$Slug").Replace('APPNAME', (Plain $Set.AppName))
+    $Text = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-App.ps1')).Replace('Installs or uninstalls APPNAME.', 'Takes APPNAME off the PC.').Replace('TODAY', (Get-Date -Format 'dd\/MM\/yyyy')).Replace('MERO-Deploy-App', "MERO-Deploy-Remove$Slug").Replace('INSTALLER', '(none needed)').Replace('APPNAME', (Plain $Set.AppName))
     [IO.File]::WriteAllText($File, $Text, (New-Object Text.UTF8Encoding $true))
     $Close = @($Set.CloseApps -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ } | ForEach-Object { Quote $_ }) -join ','
     Write-Script $File @{ AppName = Quote $Set.AppName; Branch = Quote $Set.Branch; Installer = "''"; InstallArgs = "''"; UninstallArgs = Quote $Set.UninstallArgs; CloseApps = $(if ($Close) { $Close } else { "''" }); RemoveOnly = '$true'; Developer = $Set.Developer }
@@ -871,7 +981,7 @@ function New-RemovalPackage($Set, $In) {    # the same script, switched to only 
     $New
 }
 
-function Get-RemediationFolder { Join-Path (Split-Path $Folder) $(if (Test-Standard) { 'Remediation' } else { "Remediation $($Pack.App)" }) }
+function Get-RemediationFolder { Join-Path (Split-Path $Folder) $(if (Test-Standard) { 'Remediation' } else { "Remediation $($Pack.App -replace '[\\/:*?"<>|]')" }) }
 
 function New-OldRemoval($Set, $Dir) {    # Intune Remediation scripts that find and remove versions older than the one you deploy
     if (($Set.AppName -replace '\W').Length -lt 3) { throw 'Type the app name as shown in Add or Remove Programs, at least 3 letters, so it cannot match the wrong app.' }
@@ -884,8 +994,8 @@ function New-OldRemoval($Set, $Dir) {    # Intune Remediation scripts that find 
     }
     New-Item $Dir -ItemType Directory -Force | Out-Null
     foreach ($Name in $OldRemoval.Keys) {
-        $Text = $OldRemoval[$Name].Replace('@@COMMON@@', $OldCommon).Replace('@@HIDE@@', $Shared['Hide-Secret']).Replace('@@MATCHING@@', $Matching)
-        foreach ($Key in $Fill.Keys) { $Text = $Text.Replace("= $Key #", "= $("$($Fill[$Key])".PadRight(21)) #").Replace($Key, $Fill[$Key]) }    # the comments line up
+        $Text = $OldRemoval[$Name].Replace('@@COMMON@@', $OldCommon).Replace('@@HIDE@@', $Shared['Hide-Value']).Replace('@@OPEN@@', $Shared['Test-Open']).Replace('@@MATCHING@@', $Matching)
+        $Text = Fill $Text $Fill
         if ($Name -like '*.ps1') { $Text = Set-Developer $Text $Set.Developer; [void](Get-ScriptLine $Text) }    # stops here if there is a mistake in it
         Set-Content -LiteralPath (Join-Path $Dir $Name) ($Text -replace '\r?\n', "`r`n") -Encoding UTF8
     }
@@ -959,6 +1069,8 @@ $IfOpen     = @@CLOSE@@ # leave it for the next run while one of these is open
 
 @@HIDE@@
 
+@@OPEN@@
+
 if (-not $ReportOnly -and ($IfOpen -join '') -and (Get-Process $IfOpen -ErrorAction SilentlyContinue)) { Write-Output "$App is open, so it will try again next time"; exit 1 }
 
 $Said = @()
@@ -974,8 +1086,9 @@ foreach ($One in $Go) {
             if (-not $Switch) { $Said += "No silent switch for $($One.DisplayName)"; continue }
             $Opt = "$Opt $Switch".Trim()
         }
+        if (Test-Open $Exe $Opt) { $Said += "Left $($One.DisplayName) alone, because ordinary users may be able to change $Exe or a folder above it, it runs another file, or it could not be checked"; continue }
     }
-    if ($ReportOnly) { $Said += "Would run: $Exe $(Hide-Secret $Opt)"; continue }
+    if ($ReportOnly) { $Said += "Would run: $Exe $(Hide-Value $Opt)"; continue }
     $More = if ($Opt) { @{ ArgumentList = $Opt } } else { @{} }
     $Run  = Start-Process $Exe @More -PassThru -WindowStyle Hidden
     $null = $Run.Handle                # or the exit code cannot be read later
@@ -1021,8 +1134,10 @@ function New-UserRemoval {    # Intune Remediation scripts for installs made by 
     New-Item $Dir -ItemType Directory -Force | Out-Null
     $Dev  = (Read-Script (Join-Path $Folder $Pack.Script)).Developer
     foreach ($Name in $UserRemoval.Keys) {
-        $Text = $UserRemoval[$Name].Replace('@@NAME@@', (Plain $Pack.App)).Replace('@@HIDE@@', $Shared['Hide-Secret']).Replace('@@MATCHING@@', $Shared['Test-AppName']).Replace('@@APP@@', (Quote $Pack.App)).Replace('@@BRANCH@@', (Quote $Pack.Set.Branch)).Replace('@@SWITCH@@', (Quote $Pack.Set.UninstallArgs)).Replace('@@TODAY@@', (Get-Date -Format 'dd\/MM\/yyyy'))
-        Set-Content -LiteralPath (Join-Path $Dir $Name) (Set-Developer $Text $Dev) -Encoding UTF8
+        $Text = Fill $UserRemoval[$Name].Replace('@@HIDE@@', $Shared['Hide-Value']).Replace('@@MATCHING@@', $Shared['Test-AppName']) @{ '@@NAME@@' = Plain $Pack.App; '@@APP@@' = Quote $Pack.App; '@@BRANCH@@' = Quote $Pack.Set.Branch; '@@SWITCH@@' = Quote $Pack.Set.UninstallArgs; '@@TODAY@@' = Get-Date -Format 'dd\/MM\/yyyy' }
+        $Text = Set-Developer $Text $Dev
+        [void](Get-ScriptLine $Text)
+        Set-Content -LiteralPath (Join-Path $Dir $Name) $Text -Encoding UTF8
     }
     $Dir
 }
@@ -1063,14 +1178,14 @@ foreach ($App in Get-App) {
     else {
         $Quiet = $App.QuietUninstallString
         $Line  = if ($Quiet) { $Quiet } else { $App.UninstallString }
-        if ($Line -notmatch '^"([^"]+)"\s*(.*)$' -and $Line -notmatch '^(.+?\.exe)\s*(.*)$') { Write-Output "Cannot read the uninstall command: $Line"; continue }
+        if ($Line -notmatch '^"([^"]+)"\s*(.*)$' -and $Line -notmatch '^(.+?\.exe)\s*(.*)$') { Write-Output "Cannot read the uninstall command of $($App.DisplayName)"; continue }
         $Exe = $Matches[1]; $Opt = $Matches[2]
         if (-not $Quiet) {
             if (-not $Switch) { Write-Output "No silent switch for $($App.DisplayName)"; continue }
             $Opt = "$Opt $Switch".Trim()
         }
     }
-    Write-Output "Running: $Exe $(Hide-Secret $Opt)"
+    Write-Output "Running: $Exe $(Hide-Value $Opt)"
     $More = if ($Opt) { @{ ArgumentList = $Opt } } else { @{} }
     $Run  = Start-Process $Exe @More -PassThru -WindowStyle Hidden
     if (-not $Run.WaitForExit(1200000)) { Write-Output "Not finished after 20 minutes, so it may be waiting for a click"; exit 1 }
@@ -1108,6 +1223,35 @@ exit 1
 '@
 
 # ---- Recipe ----
+function Hide-Step($Code) {    # your own steps, as they are safe to print. Every piece of text in them is hidden unless it is known to be harmless: a path, a registry key, a program, or a switch that Hide-Value knows. Comments are left out
+    $Tokens = $Errors = $null
+    $Ast  = [Management.Automation.Language.Parser]::ParseInput($Code, [ref]$Tokens, [ref]$Errors)
+    if ($Errors) { return '(not shown, because it could not be read)' }
+    $Safe = '^(\$PSScriptRoot\\|[A-Za-z]:\\|HK(LM|CU|CR|U)?:?\\|HKEY_\w+\\|AppData\\|Software\\)[^;|&]*$|^(DWord|QWord|String|ExpandString|Disabled|Manual|Automatic|SilentlyContinue|Stop|Continue|Ignore|[\w-]+\.exe)$'
+    $Swap = @(foreach ($Part in $Ast.FindAll({ $args[0] -is [Management.Automation.Language.StringConstantExpressionAst] -or $args[0] -is [Management.Automation.Language.ExpandableStringExpressionAst] -or $args[0] -is [Management.Automation.Language.ConstantExpressionAst] }, $true)) {
+        $Up  = $Part.Parent
+        $Cmd = $Up -is [Management.Automation.Language.CommandAst]
+        if ($Up -is [Management.Automation.Language.MemberExpressionAst] -and $Up.Member -eq $Part) { continue }    # the name of a property, not a value
+        if ($Cmd -and $Up.CommandElements[0] -eq $Part) { continue }                                              # the name of a command
+        if ($Part -isnot [Management.Automation.Language.StringConstantExpressionAst] -and $Part -isnot [Management.Automation.Language.ExpandableStringExpressionAst]) {
+            if ($Cmd -and "$($Part.Value)" -match '^-?\d{4,}$') { [pscustomobject]@{ From = $Part.Extent.StartOffset; To = $Part.Extent.EndOffset; New = '***' } }    # a long number handed to a command could be a PIN
+            continue
+        }
+        $Value = "$($Part.Value)".Replace('`"', '"')
+        $New   = if ($Cmd -and $Up.GetCommandName() -eq 'Run' -and $Up.CommandElements.Count -gt 2 -and $Up.CommandElements[2] -eq $Part) { "'" + (Hide-Value $Value).Replace("'", "''") + "'" } elseif ($Value -match $Safe) { continue } else { "'***'" }
+        [pscustomobject]@{ From = $Part.Extent.StartOffset; To = $Part.Extent.EndOffset; New = $New }
+    }) + @($Tokens | Where-Object { $_.Kind -eq 'Comment' } | ForEach-Object { [pscustomobject]@{ From = $_.Extent.StartOffset; To = $_.Extent.EndOffset; New = '' } })
+    $Done = $Code.Length
+    foreach ($One in @($Swap | Sort-Object @{ Expression = 'From'; Descending = $true }, @{ Expression = 'To'; Descending = $false })) {    # last first, so the positions stay right
+        if ($One.To -gt $Done) { continue }    # inside one that is already hidden
+        $Inside = @($Swap | Where-Object { $_ -ne $One -and $_.From -le $One.From -and $_.To -ge $One.To -and ($_.To - $_.From) -gt ($One.To - $One.From) })
+        if ($Inside) { continue }              # the text around it is dealt with as a whole
+        $Code = $Code.Substring(0, $One.From) + $One.New + $Code.Substring($One.To)
+        $Done = $One.From
+    }
+    $Code
+}
+
 function Get-CompanyLogo($Else) {    # your own logo, saved once and used on every recipe and new package
     $Logo = Join-Path $PSScriptRoot 'Company.png'
     if (Test-Path -LiteralPath $Logo) { $Logo } else { $Else }
@@ -1145,7 +1289,7 @@ function New-Recipe($Ans) {    # returns the finished recipe
     $Logo  = Get-CompanyLogo
     $Own   = @(foreach ($Step in 'BeforeInstall', 'AfterInstall', 'BeforeUninstall', 'AfterUninstall') {
         $Block = $Pack.Ast.EndBlock.Statements | Where-Object { "$($_.Left)" -eq "`$$Step" }
-        $Lines = @("$($Block.Right)".Trim().TrimStart('{').TrimEnd('}') -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notlike '#*' })
+        $Lines = @((Hide-Step "$($Block.Right)".Trim().TrimStart('{').TrimEnd('}')) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         if ($Lines) { , @(($Step -creplace '(?<=[a-z])(?=[A-Z])', ' ').Replace('Install', 'install').Replace('Uninstall', 'uninstall'), ($Lines -join "`n"), 'mono') }
     })
     $Set   = $Pack.Set
@@ -1215,7 +1359,7 @@ function Get-ScriptLine($Text) {    # the 'name = value' lines at the top level,
 }
 
 function Set-Developer($Text, $Name) {    # the Developer line in the script header, under Author. No name, no line
-    $Name = ("$Name" -replace '#>' -replace '\s+', ' ').Trim()
+    $Name = ("$Name" -replace '[<>]' -replace '\s+', ' ').Trim()
     $Old  = [regex]'(?m)^( +Developer:) *[^\r\n]*\r?\n'
     if (-not $Name) { return $Old.Replace($Text, '', 1) }
     $Safe = $Name.Replace('$', '$$')
@@ -1304,7 +1448,8 @@ function New-Step($Job, $Ans, $File) {    # returns the lines for a common job
     if ($File) {
         $To = Join-Path (Join-Path $Folder 'Files') (Split-Path $File -Leaf)
         if ($File -ne $To) { Copy-Item -LiteralPath $File (Join-Path $Folder 'Files') -Recurse -Force }
-        $Leaf = (Split-Path $File -Leaf).Replace('`', '``').Replace('$', '`$')
+        if (Test-Standard) { Save-Hash (Split-Path $Folder) (Get-Hash $To) }    # so Check package can tell if it is changed later
+        $Leaf = (Split-Path $File -Leaf) -replace '[`$\u201C-\u201E]', '`$0'    # curly double quotes end a string in PowerShell too
         $Full = "`$PSScriptRoot\Files\$Leaf"
     }
     $Q = Quote $Ans.Text
@@ -1329,7 +1474,9 @@ function New-Step($Job, $Ans, $File) {    # returns the lines for a common job
                 }
             }
         }
-        'Copy a config or licence file' { "New-Item $(Quote $Ans.To) -ItemType Directory -Force | Out-Null"; "Copy-Item -LiteralPath `"$Full`" $(Quote $Ans.To) -Force" }
+        'Copy a config or licence file' {
+            if ("$($Ans.To)".Trim() -notmatch '^[A-Za-z]:\\[^\\%$*?:]') { throw 'Give the full path of the folder, such as C:\Program Files\App.' }
+            "Copy-ToFolder `"$Full`" $(Quote $Ans.To)" }
         'Set a registry value' {
             $Key = "$($Ans.Key)".Trim() -replace '^(HKLM|HKEY_LOCAL_MACHINE):?\\', 'HKLM:\'
             if ($Key -notlike 'HKLM:\?*') { throw 'The key must start with HKLM:\ because the script runs as System, not as the user.' }
@@ -1361,8 +1508,8 @@ function New-Step($Job, $Ans, $File) {    # returns the lines for a common job
                      '^[A-Za-z]:\\Program Files( \(x86\))?\\Common Files(\\(Microsoft Shared|System|Services)(\\.*)?)?$',
                      '(^|\\)\.\.?(\\|$)|[. ](\\|$)|~\d'                                                                             # .. and other ways to write the same folder
             if ($Dir -notmatch '^[A-Za-z]:\\[^\\*?:]+\\[^*?:]+$' -or ($Guard | Where-Object { $Dir -match $_ })) { throw 'That folder is too close to Windows itself to delete safely. Give the full path of the app folder.' }
-            "Remove-Item -LiteralPath $(Quote $Dir) -Recurse -Force -ErrorAction SilentlyContinue"
-            "if (Test-Path -LiteralPath $(Quote $Dir)) { Write-Host $(Quote "WARNING: could not remove all of $Dir") }"
+            if (-not (Select-String -LiteralPath (Get-ChildItem -LiteralPath $Folder -Filter 'MERO-Deploy-*.ps1' | Select-Object -First 1).FullName -SimpleMatch 'function Remove-Folder' -Quiet)) { throw 'This script was made by an older Studio and cannot do that. Press More, then Update to a new version, to move it to the latest script. Then add this step.' }
+            "Remove-Folder $(Quote $Dir)"
         }
     }
 }
@@ -1405,7 +1552,7 @@ function Test-AllPackage($Path) {    # checks them all and returns one page
         $Page += "<h2>$($Part[0]) ($($Part[1].Count))</h2><div class='box'>"
         foreach ($One in $Part[1]) {
             $Note  = if ($One.First) { "<div class='fix'>$(Html $One.First)$(if ($One.Fails + $One.Warns -gt 1) { " (and $($One.Fails + $One.Warns - 1) more)" })</div>" }
-            if ($One.Old) { $Note += "<div class='fix'>Made with an older script. Use More, Update to a new version, next time you repackage it.</div>" }
+            if ($One.Old) { $Note += "<div class='fix'>Made with an older script. It lacks the latest safety fixes. Use More, Update to a new version, before you use it again.</div>" }
             $Page += "<div class='row $($Part[2].ToLower())'><div class='tag'>$($Part[2])</div><div class='text'><a class='go' href='mero:$([array]::IndexOf($Found, $One))'>$([Net.WebUtility]::HtmlEncode($One.Name))</a>$Note</div></div>"
         }
         $Page += '</div>'
@@ -1427,6 +1574,9 @@ function Test-Package {
     foreach ($File in $Scripts) { try { Test-Script $File } catch { Add FAIL "The check could not finish: $_" 'Some checks have not run. Fix what it says and check again.' } }
 
     $script:Group = 'Package'
+    foreach ($One in @('Studio is', (Join-Path $PSScriptRoot 'MERO-Deploy-Studio.ps1')), @('This package is', "$(Join-Path $Folder $(if ($Scripts) { $Scripts[0].Name }))")) {
+        if (Test-Shared $One[1]) { Add WARN "$($One[0]) in a folder that other people may be able to change, or it could not be checked: $(Split-Path $One[1])" 'They could add their own code to what you send out. Keep it in a folder that only you and administrators can change, on a drive of this PC.' }
+    }
     $Blocked = @($All | Where-Object { Get-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue })
     if ($Blocked) { Add WARN "Windows has marked these as downloaded from the internet: $($Blocked.Name -join ', ')" "This can hang a test run. In PowerShell: Get-ChildItem '$Folder' -Recurse | Unblock-File" }
     $Extra = @($All | Where-Object { $_.Extension -in $Junk })
@@ -1817,13 +1967,13 @@ function Show-NewPackage($Path, $Update) {    # asks for the settings, returns t
         $Set.RemoveOld = if ($Was.RemoveOld) { 'Yes' } else { 'No' }    # never switched on for you
         if ($Ans.Vendor) { $Set.Vendor = $Ans.Vendor }
         if ($Same -and $Was.InstallArgs) { $Set.InstallArgs = $Was.InstallArgs }
-        if ($Same -and $Was.Transform -and -not $Set.Transform) { $Set.Transform = $Was.Transform }    # the old .mst is carried over, so check it suits the new version
+        if ($Same -and $Was.Transform -and -not $Set.Transform) { $Set.Transform = Join-Path (Join-Path $Folder 'Files') ([IO.Path]::GetFileName($Was.Transform)) }    # the old .mst is carried over, so check it suits the new version
         if ($Was.UninstallArgs) { $Set.UninstallArgs = $Was.UninstallArgs } elseif (-not $Same -and $Was.InstallArgs) { $Set.UninstallArgs = $Was.InstallArgs }
     }
     $Fields = @('Vendor', 'Vendor'), @('AppName', 'App name, as shown in Add or Remove Programs'), @('Version', 'Version'), @('Arch', 'Architecture (x64, x86 or arm64)'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'),
               @('InstallArgs', 'Silent switch to install (for an .msi: extra properties, usually blank)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version'), @('RemoveOld', 'Remove older versions first (No for apps with settings or a licence to keep)'),
               @('CloseApps', 'Process to close, such as vlc (commas for more than one)'), @('Developer', 'Developer, for the script header (remembered for next time)')
-    if ($Path -like '*.msi') { $Fields += , @('Transform', 'Transform (.mst) beside the .msi to apply (blank = none)') }
+    if ($Path -like '*.msi') { $Fields += , @('Transform', "Transform (.mst), blank = none$(if ($Set.Beside) { ". Found: $($Set.Beside)" })") }
     foreach ($Field in $Fields) {
         if (-not $Set[$Field[0]] -and $Field[0] -notin 'Developer', 'Transform', 'Branch' -and -not ($Path -like '*.msi' -and $Field[0] -like '*Args')) { $Field[1] += '  -  NOT FOUND, please type it' }
     }
@@ -1849,7 +1999,8 @@ function Open-Made($Made) { if ($Made) { Set-PackageFolder $Made; $script:JustMa
 function Start-Sandbox([switch]$Upgrade) {
     $Exe = "$env:windir\System32\WindowsSandbox.exe"
     if (-not (Test-Path $Exe)) { throw "Windows Sandbox is not turned on. It needs Windows Pro or Enterprise.`n`nSearch the Start menu for 'Turn Windows features on or off', tick Windows Sandbox and restart." }
-    if (-not $Upgrade) { Start-Process $Exe "`"$(New-SandboxTest)`""; return }
+    $Online = [Windows.Forms.MessageBox]::Show($Form, "Does this installer need the internet?`n`nNo is safer. With Yes, it can also reach your own network while the test runs.", 'MERO Deploy Studio', 'YesNo', 'Question', 'Button2') -eq 'Yes'
+    if (-not $Upgrade) { Start-Process $Exe "`"$(New-SandboxTest '' '' $Online)`""; return }
     $Old = Select-Installer $(if ($Pack.Remove) { "Pick an installer for $($Pack.App), to put on before removing it" } else { "Pick an OLDER installer for $($Pack.App)" })
     if (-not $Old) { return }
     $Ans = @{ Args = '' }
@@ -1858,7 +2009,7 @@ function Start-Sandbox([switch]$Upgrade) {
         $Ans.Args = if ($Kind) { $Kind.Use } elseif ($Pack.Set.UninstallArgs) { $Pack.Set.UninstallArgs } else { '/S' }
         if (-not (Show-Question 'Old version' @(, @('Args', "Silent switch for $(Split-Path $Old -Leaf)")) $Ans 'Start the test')) { return }
     }
-    Start-Process $Exe "`"$(New-SandboxTest $Old $Ans.Args)`""
+    Start-Process $Exe "`"$(New-SandboxTest $Old $Ans.Args $Online)`""
 }
 
 function Open-RawScript($Path) {
@@ -1893,12 +2044,11 @@ function Show-Editor {    # settings in boxes, extra steps in tabs, and the raw 
     foreach ($Field in @('AppName', 'App name, as shown in Add or Remove Programs', 'text'), @('Version', 'Version you are deploying', 'text'), @('Branch', 'One release line only, such as 8.0 x64 (or blank)', 'text'),
                        @('Installer', 'Installer file, in the Files folder', 'text'), @('CloseApps', 'Apps to close, such as vlc (commas for more)', 'list'),
                        @('InstallArgs', 'Silent switch for an .exe, or properties for an .msi', 'text'), @('UninstallArgs', 'Silent switch to uninstall an .exe version', 'text'),
-                       @('WarnSeconds', 'Minutes to warn the user (0 = no warning)', 'minutes'), @('MaxDefers', 'Times they can defer (0 = no Defer button)', 'number'),
-                       @('MaxMissed', 'Close anyway after this many missed warnings (0 = never)', 'number'),
+                       @('WarnSeconds', 'Minutes to warn the user (0 = no warning)', 'minutes'), @('MaxDefers', 'Times they can defer (0 = no Defer button)', 'number'), @('MaxMissed', 'Close anyway after this many missed warnings (0 = never)', 'number'),
                        @('DoneSeconds', 'Seconds to show the finished message (0 = none)', 'number'), @('WindowTitle', 'Title of the warning window', 'text'),
                        @('Transform', 'Transform (.mst) in the Files folder, for an .msi', 'text'),
                        @('Developer', 'Developer, shown in the script header', 'plain'),
-                       @('RemoveOld', 'Remove older versions before installing', 'tick')) {
+                       @('RemoveOld', 'Remove older versions before installing', 'tick'), @('TrustOpenFolder', 'Run uninstallers that users can change (not safe)', 'tick'), @('FullMsiLog', 'Always write the full .msi log (only for testing)', 'tick')) {
         if (-not $Data.ContainsKey($Field[0])) { continue }    # an older script without this setting
         $Left = 18 + 402 * ($Count % 2)
         $Top  = 14 + 60 * [Math]::Floor($Count / 2)
@@ -1995,7 +2145,7 @@ function Show-Editor {    # settings in boxes, extra steps in tabs, and the raw 
                 $File = $Ask.FileName
             }
             if ($Job.PickFolder) { $File = Select-Folder $Job.Name $Folder; if (-not $File) { return } }
-            if ($Job.Name -like '*every user*' -and [IO.File]::ReadAllText($Path) -notmatch 'function Copy-ToUsers') { throw 'This script was made by an older Studio and cannot do that. Press More, then Update to a new version, to move it to the latest script. Then add this step.' }
+            if (($Job.Name -like '*every user*' -or $Job.Name -eq 'Copy a config or licence file') -and [IO.File]::ReadAllText($Path) -notmatch 'function Copy-ToFolder') { throw 'This script was made by an older Studio and cannot do that. Press More, then Update to a new version, to move it to the latest script. Then add this step.' }
             if ($Job.Ask -and -not (Show-Question $Job.Name $Job.Ask $Ans 'Add this step')) { return }
             $Lines = @(New-Step $Job $Ans $File) -join "`r`n"
             $Box   = $Boxes[$Job.Slot]
@@ -2058,7 +2208,11 @@ $MoreItems = @(
         if (-not (Show-Question 'Removal package' $Fields $Set 'Choose where to save')) { return }
         Save-Developer $Set.Developer
         $In = Select-Folder 'Pick where to put the removal package' $Folder
-        if ($In) { Open-Made (New-RemovalPackage $Set $In) }
+        if ($In) {
+            $New = New-RemovalPackage $Set $In
+            if ($Pack.Remove) { Copy-Custom $New }    # the same package made again, so keep what you changed
+            Open-Made $New
+        }
     }),
     @('-'),
     @('Test an upgrade in Sandbox...', 'Pack', { Start-Sandbox -Upgrade }),

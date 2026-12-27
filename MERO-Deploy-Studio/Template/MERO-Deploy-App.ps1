@@ -16,7 +16,7 @@
     Company:        MERO Corporation
     Author:         MERO Endpoint
     Date:           TODAY
-    Version:        3.8
+    Version:        4.3
 #>
 
 param([ValidateSet('Install','Uninstall')][string]$Mode = 'Install', [switch]$Silent)
@@ -30,12 +30,14 @@ $InstallArgs   = '/S'                  # silent switch for an .exe, or extra pro
 $UninstallArgs = '/S'                  # silent switch for an .exe uninstaller
 $Transform     = ''                    # .mst file in the Files folder to apply to an .msi ('' = none)
 $CloseApps     = 'app'                 # process names to close, e.g. 'vlc','other'
-$RemoveOld     = $false                # $true = remove older versions before installing (needs $Version)
+$RemoveOld     = $false                # $true = remove every installed version before installing
+$TrustOpenFolder = $false              # $true = run an app's uninstaller as System even if ordinary users can change it, or it runs a script
 $RemoveOnly    = $false                # $true = this package only takes the app off
 $WarnSeconds   = 900                   # warning shown before closing, 900 = 15 minutes (0 = no warning)
 $DoneSeconds   = 60                    # 'finished' message shown if the app was closed (0 = no message)
 $MaxDefers     = 3                     # times a user can defer (0 = no Defer button)
-$MaxMissed     = 0                     # close it anyway after this many warnings nobody answered (0 = never)
+$MaxMissed     = 0                     # close the app anyway after this many warnings nobody answered (0 = never)
+$FullMsiLog    = $false                # $true = always write the full .msi log, to find out why an install fails. It can hold keys and passwords, so only for testing
 $WaitMinutes   = 40                    # longest to wait for everything it runs, all together
 $DeferCode     = 1602                  # exit code returned to Intune when the user defers
 $Logo          = 'Logo.png'            # logo on the warning window, beside this script ('' = none)
@@ -54,7 +56,7 @@ $AfterInstall    = {
 $BeforeUninstall = {
 }
 $AfterUninstall  = {
-    # Remove-Item 'C:\ProgramData\App' -Recurse -Force -ErrorAction SilentlyContinue
+    # Remove-Folder 'C:\ProgramData\App'
 }
 
 # ---- Script ----
@@ -76,6 +78,8 @@ New-Item $LogDir -ItemType Directory -Force | Out-Null
 $LogFile = "$LogDir\$($AppName -replace '\W','_')_$Mode.log"
 if ((Get-Item $LogFile -ErrorAction SilentlyContinue).Length -gt 5MB) { Remove-Item $LogFile -Force }
 Start-Transcript $LogFile -Append -Force | Out-Null    # adds to the last one, so deferrals stay in the log
+function Protect-Log($File) { icacls $File /inheritance:r /grant '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null }    # only administrators can read it, in case it holds something private
+Protect-Log $LogFile
 $Code    = 0
 $LastCode = 0
 $Until   = $null
@@ -89,12 +93,25 @@ function Finish($ExitCode) {
     exit $ExitCode
 }
 
-function Hide-Secret($Text) {           # keeps passwords and licence keys out of logs and reports
-    "$Text" -replace '(?i)(\w*(?:key|password|passwd|pwd|token|secret|serial|licen[cs]e)\w*\s*[=:]\s*|(?<=^|\s)[/-]{1,2}\w*(?:key|password|passwd|pwd|token|secret|serial)\w*\s+(?=[^\s/-]))("[^"]*"|\S+)', '$1***'
+function Hide-Value($Text) {            # a command line, as it is safe to write in a log. Every value is hidden unless it is known to be harmless: a common switch, a setting on the list below, a setting in capitals that is yes, no, true, false, 0 or 1, a full path or a product code. So a password or key never shows, whatever it is called
+    $Switch = '^(s|q[nbr]?|quiet|silent|verysilent|sp-|suppressmsgboxes|norestart|forcerestart|promptrestart|passive|exenoui|exebasicui|install|uninstall|repair|update|modify|i|x|a|y|nocancel|noicons|(no|force)?closeapplications|(no)?restartapplications|allusers|currentuser|removeonly|runfromtemp|force|wait|nowait|log|l\*v?|l0x[0-9a-f]{4}|accept-?eula)$'
+    $Known  = '^(INSTALLLEVEL|ALLUSERS|REBOOT|REBOOTPROMPT|INSTALLDIR|TARGETDIR|APPDIR|INSTALLLOCATION|INSTALLFOLDER|ADDLOCAL|ADDDEFAULT|ADDSOURCE|REMOVE|REINSTALL|REINSTALLMODE|TRANSFORMS|MSIINSTALLPERUSER|MSIRESTARTMANAGERCONTROL|MSIRMSHUTDOWN|ARPSYSTEMCOMPONENT|ARPNOMODIFY|ARPNOREMOVE|ARPNOREPAIR|LIMITUI|ROOTDRIVE|DIR|D|LOG|LANG|LANGUAGE|TASKS|MERGETASKS|COMPONENTS|TYPE|GROUP|_\?)$'
+    [regex]::Replace("$Text", '(?:[^\s"]+|"[^"]*")+', {
+        param($M)
+        $T = $M.Value
+        if ($T -match '^[/-]{1,2}([\w*-]+)$' -and $Matches[1] -match $Switch) { return $T }
+        if ($T -match '^"?([A-Za-z]:\\|\$PSScriptRoot\\)[^"]*"?$' -or $T -match '^\{[0-9A-Fa-f-]{36}\}$' -or $T -match '^[/-][A-Za-z]"[A-Za-z]:\\[^"]*"$') { return $T }
+        if ($T -match '^([/-](?:v|sp))"(.*)"$') { $Lead = $Matches[1]; $In = $Matches[2]; return "$Lead`"$(Hide-Value $In)`"" }    # switches handed on to an .msi inside
+        if ($T -match '^([/-]{0,2}[\w.?-]+?)[=:](.*)$') {    # NAME=value. An unknown name is hidden too, because a password can have = in it
+            $N = $Matches[1]; $V = $Matches[2]
+            if ($N.TrimStart('/', '-') -match $Known -or ($N -cmatch '^[A-Z][A-Z0-9_]+$' -and $V.Trim('"') -match '^(0|1|yes|no|true|false)$')) { return $T }
+        }
+        '***'
+    })
 }
 
 function Run($Exe, $Arguments) {
-    Write-Host "Running: $Exe $(Hide-Secret $Arguments)"
+    Write-Host "Running: $Exe $(Hide-Value $Arguments)"
     $More  = if ($Arguments) { @{ ArgumentList = $Arguments } } else { @{} }
     $Began = Get-Date
     if (-not $Until) { $script:Until = $Began.AddMinutes($WaitMinutes) }    # one time limit for the whole job
@@ -103,15 +120,16 @@ function Run($Exe, $Arguments) {
     $null  = $p.Handle                 # or the exit code cannot be read later
     $Tree  = @($p.Id)
     $Ended = $null
+    $Quiet = @($CloseApps) + 'conhost', 'WerFault'    # the app itself may have been opened by its installer
     while ($true) {                    # wait for it and for anything it started, but not for ever
         $Left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CreationDate -ge $Began.AddSeconds(-2) -and ($_.ProcessId -in $Tree -or $_.ParentProcessId -in $Tree) })
         $Tree = @($Tree + $Left.ProcessId | Select-Object -Unique)
-        $Left = @($Left | Where-Object { $_.ProcessId -ne $p.Id -and ($_.Name -replace '\.exe$') -notin $CloseApps })    # the app itself may have been opened by its installer
+        $Left = @($Left | Where-Object { $_.ProcessId -ne $p.Id -and ($_.Name -replace '\.exe$') -notin $Quiet })
         if ($p.HasExited) {
             if (-not $Left) { break }
             if (-not $Ended) { $Ended = Get-Date }
-            $Most = if ($Left.Name -match 'setup|install|msiexec|unins|\.tmp$') { 10 } else { 1 }    # minutes. A helper or updater left running is not worth waiting for
-            if (((Get-Date) - $Ended).TotalMinutes -ge $Most -or (Get-Date) -ge $Until) { Write-Host "Carried on, but these are still running: $($Left.Name -join ', ')"; break }
+            $Busy = @($Left | Where-Object { $_.Name -match 'setup|install|msiexec|^(un_|au_|is-)|\.tmp$' -or "$($_.ExecutablePath)" -match '\\Temp\\' -or "$($_.ExecutablePath)" -like (Join-Path $PSScriptRoot '*') })    # still installing. Anything else is a helper or updater that stays open
+            if (((Get-Date) - $Ended).TotalMinutes -ge $(if ($Busy) { 10 } else { 1 }) -or (Get-Date) -ge $Until) { Write-Host "Carried on, but these are still running: $($Left.Name -join ', ')"; break }
         }
         elseif ((Get-Date) -ge $Until) { Write-Host "Not finished after $WaitMinutes minutes, so it may be waiting for a click. It is still running: $($p.Id) $Exe"; Finish 1460 }
         Start-Sleep 2
@@ -131,7 +149,7 @@ function Get-Ver($Text) {              # the first version number in some text, 
 function Test-AppName($One, $Name, $Branch) {    # is this Add or Remove Programs entry the app? Only a version, (x64) and the like may follow the name. If in doubt, it is not
     $Name = "$Name".Trim(' -')
     $Full = "$($One.DisplayName)"
-    if (-not $Name) { return $false }
+    if (-not $Name -or $Full.Length -gt 300) { return $false }    # a very long name could keep this busy for ever
     $Word = '(?>(?:x64|x86|amd64|arm64|64-bit|32-bit)\s+edition|v?\d[\w.+-]*|version|release|build|update|bit|x64|x86|amd64|arm64|win32|win64|user|system|[a-z]{2}-[a-z]{2})(?![\w])'
     if ($Full -notmatch "^$([regex]::Escape($Name))(?>\s*\([\s,_-]*$Word(?>[\s,_-]+$Word)*\s*\)|[\s,_-]+$Word)*[\s,_-]*$") { return $false }
     $Rest = $Full.Substring($Name.Length) -replace '(32|64)[\s-]?bit'
@@ -151,20 +169,61 @@ function Get-App {
         Where-Object { Test-AppName $_ $AppName $Branch }
 }
 
-function Remove-App($UpTo) {           # $UpTo = only this version and older. Newer ones, and any that do not say, are left alone
-    function Get-Target { Get-App | Where-Object { -not $UpTo -or ("$($_.DisplayVersion)" -match '\d' -and (Get-Ver $_.DisplayVersion) -le $UpTo) } }
+function Test-Open($Path, [string]$Arguments, [switch]$Above, $Also) {    # true unless only Windows and administrators can change this program and every folder above it. -Above = look only at the folders above. $Also = one more person to trust. If in doubt, true
+    $Trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') + @($Also | Where-Object { $_ })    # System, Administrators, TrustedInstaller
+    if ($Path -match '(^|[\\/])\.\.([\\/]|$)') { return $true }
+    if ($Above -and -not ($Path -match '^([A-Za-z]:\\|/)' -and (Split-Path $Path))) { return $true }
+    if (-not $Above) {
+        if ($Path -notmatch '^[A-Za-z]:\\') { $Path = Join-Path "$env:windir\System32" $Path }
+        # If it runs another file, that has to be safe too. This is any launcher, not only the ones named here
+        $Runs   = '\.(bat|cmd|ps1|psm1|vbs|vbe|js|jse|mjs|cjs|wsf|wsh|hta|jar|py|pyw|pyz|pl|rb|lua|php|tcl|au3|a3x|ahk|dll|ocx|cpl|inf|isu|iss|msi|msp|mst|scr|exe)$'
+        $Launch = (Split-Path $Path -Leaf) -match '^(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|msiexec|javaw?|python[\d.]*w?|pyw?|forfiles|conhost|installutil|isuninst|node|perl|ruby|php|bash|wsl|msbuild|wmic|mmc|control|hh|schtasks|pcalua|autoit3|autohotkey\w*)(\.exe)?$'
+        $Full   = '[A-Za-z]:[\\/][^"*?<>|,]+?\.\w{2,10}(?=["''\s,;)&]|$)'
+        $Files  = @([regex]::Matches($Arguments, $Full) | ForEach-Object { $_.Value.Replace('/', '\') } | Where-Object { $Launch -or $_ -match $Runs })
+        $Rest   = [regex]::Replace($Arguments, $Full, ' ')
+        if ($Launch -and (-not $Files -or $Rest -match '[A-Za-z]:[\\/]|\\\\|%\w+%|\$\w+')) { return $true }    # it does not say which file, or not in a way that can be followed
+        foreach ($Word in $Rest -split '[\s"'',;=()&]+') { if ($Word -match $Runs) { return $true } }          # a file with no full path, or on another PC
+        foreach ($File in $Files) { if (Test-Open $File -Also $Also) { return $true } }
+    }
+    $At   = if ($Above) { Split-Path $Path } else { $Path }
+    $Mask = if ($Above) { 0x500D0040 } else { 0x500D0046 }    # to write, add, delete or take over
+    $Step = 0
+    while ($At) {
+        try {
+            if ("$((Get-Item -LiteralPath $At -Force -ErrorAction Stop).Attributes)" -match 'ReparsePoint') { return $true }
+            $Acl = Get-Acl -LiteralPath $At -ErrorAction Stop
+            if ("$($Acl.GetOwner([Security.Principal.SecurityIdentifier]))" -notin $Trusted) { return $true }
+            foreach ($Rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ("$($Rule.IdentityReference)" -notin $Trusted -and "$($Rule.AccessControlType)" -eq 'Allow' -and "$($Rule.PropagationFlags)" -notmatch 'InheritOnly' -and ([int]$Rule.FileSystemRights -band $Mask)) { return $true }
+            }
+        } catch { return $true }
+        if ($Step -ge 1) { $Mask = 0x500D0040 }    # higher up than its own folder, only swapping a folder matters
+        $Step++
+        $At = Split-Path $At
+    }
+    $false
+}
+
+function Remove-App($UpTo, [switch]$Check) {           # $UpTo = only this version and older. Newer ones, and any that do not say, are left alone
+    function Get-Target { Get-App | Where-Object { -not $UpTo -or ("$($_.DisplayVersion)" -match '\d' -and (Get-Ver $_.DisplayVersion) -gt (Get-Ver '') -and (Get-Ver $_.DisplayVersion) -le $UpTo) } }
     $Found = @(Get-Target)
-    if ($Found) { Write-Host "Removing: $(($Found | ForEach-Object { "$($_.DisplayName) [$($_.DisplayVersion)]" }) -join ', ')" }
+    if ($Found -and -not $Check) { Write-Host "Removing: $(($Found | ForEach-Object { "$($_.DisplayName) [$($_.DisplayVersion)]" }) -join ', ')" }
     foreach ($App in $Found) {
         if (-not (Test-Path -LiteralPath $App.PSPath)) { continue }    # already went with the one before it
         $Line = "$($App.UninstallString)"
-        if (($App.WindowsInstaller -eq 1 -or $Line -match 'msiexec') -and "$($App.PSChildName) $Line" -match '(\{[0-9A-F-]{36}\})') { Run 'msiexec.exe' "/x $($Matches[1]) /qn /norestart"; $script:Removed = $true; continue }
+        if (($App.WindowsInstaller -eq 1 -or $Line -match 'msiexec') -and "$($App.PSChildName) $Line" -match '(\{[0-9A-F-]{36}\})') { if ($Check) { continue }; Run 'msiexec.exe' "/x $($Matches[1]) /qn /norestart"; $script:Removed = $true; continue }
         $Own = $UninstallArgs
         if (-not $Own) { $Line = "$($App.QuietUninstallString)" }    # no switch set, so only use the app's own silent command
-        if ($Line -match '^"([^"]+)"\s*(.*)$' -or $Line -match '^(.+?\.exe)\s*(.*)$') { Run $Matches[1] "$($Matches[2]) $Own".Trim(); $script:Removed = $true }
+        if ($Line -match '^"([^"]+)"\s*(.*)$' -or $Line -match '^(.+?\.exe)\s*(.*)$') {
+            $Exe = $Matches[1]; $Opt = "$($Matches[2]) $Own".Trim()
+            if (-not $TrustOpenFolder -and (Test-Open $Exe $Opt)) { Write-Host "Not run: $Exe. Ordinary users may be able to change it or a folder above it, it runs another file, or it could not be checked, so it is not safe to run as System. Fix the permissions, or set `$TrustOpenFolder to `$true"; Finish 1 }
+            if ($Check) { continue }
+            Run $Exe $Opt; $script:Removed = $true
+        }
         else { Write-Host "No silent way to remove $($App.DisplayName). Set `$UninstallArgs"; Finish 1 }
     }
 
+    if ($Check) { return }
     $Waited = 0                        # some uninstallers carry on in the background
     while ((Get-Target) -and $Waited -lt 60) { Start-Sleep 2; $Waited += 2 }
     if (Get-Target) { Write-Host "$AppName is still installed"; Finish 1 }
@@ -173,11 +232,8 @@ function Remove-App($UpTo) {           # $UpTo = only this version and older. Ne
 # ---- For every user on the PC ----
 $ActiveSetup = 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\MERO-' + ($AppName -replace '\W')
 
-function Get-UserFolder {              # everyone's profile, plus Default so new users get it too
-    @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-*',
-                       'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-12-1-*' -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.ProfileImagePath }) + "$env:SystemDrive\Users\Default" | Where-Object { Test-Path -LiteralPath $_ }
-}
+$Private = "$env:ProgramFiles\MERO-Deploy"    # only administrators can write here
+$AppId   = $AppName -replace '\W'
 
 function Test-Link($User, $Path) {      # true if any folder on the way points somewhere else. This script runs as System, so a user could use that to reach Windows folders
     $At = $User
@@ -191,24 +247,126 @@ function Test-Link($User, $Path) {      # true if any folder on the way points s
     $false
 }
 
+function Invoke-ForUsers($Id, $Lines) {    # runs a few lines as the user, never as System: now for whoever is signed in, and once at the next sign-in for everyone else (Active Setup)
+    $Key  = "$ActiveSetup-$Id"
+    $When = Get-Date -Format 'yyyy,M,d,Hmm'
+    $Mark = "reg.exe add `"HKCU\SOFTWARE\Microsoft\Active Setup\Installed Components\$(Split-Path $Key -Leaf)`" /v Version /d `"$When`" /f >nul"    # it worked, so not again at the next sign-in
+    $File = Join-Path (Join-Path $Private $AppId) "$Id.cmd"    # users can run this but not change it
+    New-Item (Split-Path $File) -ItemType Directory -Force | Out-Null
+    [IO.File]::WriteAllText($File, ((@('@echo off', 'chcp 65001 >nul', 'cd /d "%SystemRoot%\System32"') + $Lines + $Mark) -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding $false))
+    $Run  = "$env:windir\System32\cmd.exe /d /c `"$File`""
+    New-Item $Key -Force | Out-Null
+    Set-ItemProperty $Key '(default)' "$AppName - $Id"
+    Set-ItemProperty $Key 'StubPath' $Run
+    Set-ItemProperty $Key 'Version' $When
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { return }
+    $Task   = "MERO-Deploy-User-$([guid]::NewGuid())"
+    $Action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless $Run"
+    Register-ScheduledTask $Task -Action $Action -Principal (New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545') -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) -Force | Out-Null
+    Start-ScheduledTask $Task
+    $Waited = 0
+    do { Start-Sleep 2; $Waited += 2 } while ((Get-ScheduledTask $Task).State -eq 'Running' -and $Waited -lt 60)
+    Unregister-ScheduledTask $Task -Confirm:$false
+}
+
+function Test-ProfilePath($Path) { $Path -and $Path -notmatch '[%"&|<>^*?:]|(^|\\)\.\.?(\\|$)' }
+
 function Copy-ToUsers($From, $To) {    # e.g. Copy-ToUsers "$PSScriptRoot\Files\settings.ini" 'AppData\Roaming\App'
-    foreach ($User in Get-UserFolder) {
-        $Leaf = "$To\$(Split-Path $From -Leaf)"
-        $Link = (Test-Link $User $Leaf) -or (Get-ChildItem -LiteralPath "$User\$Leaf" -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' })
-        if ($Link) { Write-Host "Skipped $User\$To - a folder on the way points somewhere else"; continue }
-        New-Item "$User\$To" -ItemType Directory -Force | Out-Null
-        if (Test-Link $User $Leaf) { Write-Host "Skipped $User\$To - it changed while this was running"; continue }
-        Copy-Item -LiteralPath $From "$User\$To" -Recurse -Force
-        Write-Host "Copied to $User\$To"
-    }
+    $To = "$To".Replace('/', '\').Trim('\')
+    if (-not (Test-ProfilePath $To)) { Write-Host "WARNING: '$To' is not a folder inside a profile, so nothing was copied"; return }
+    $Id    = 'Copy-' + ("$To-$(Split-Path $From -Leaf)" -replace '\W')
+    $Stage = "$Private\$AppId\$Id"     # users can read this but not change it
+    New-Item $Stage -ItemType Directory -Force | Out-Null
+    try { Copy-Item -LiteralPath $From $Stage -Recurse -Force -ErrorAction Stop } catch { Write-Host "WARNING: nothing was copied to $To. $_"; return }
+    Invoke-ForUsers $Id @("mkdir `"%USERPROFILE%\$To`" 2>nul", "xcopy.exe `"$Stage\*`" `"%USERPROFILE%\$To`" /e /i /y /q /h /r >nul || exit /b 1")
+    Write-Host "$(Split-Path $From -Leaf) goes to $To for anyone signed in now, and at the next sign-in for everyone else"
 }
 
 function Remove-FromUsers($Path) {     # e.g. Remove-FromUsers 'AppData\Local\App'
-    foreach ($User in Get-UserFolder) {
-        if (Test-Link $User $Path) { Write-Host "Skipped $User\$Path - a folder on the way points somewhere else"; continue }
-        if (Test-Path -LiteralPath "$User\$Path") { cmd.exe /c rd /s /q "$User\$Path"; Write-Host $(if (Test-Path -LiteralPath "$User\$Path") { "WARNING: could not remove all of $User\$Path" } else { "Removed $User\$Path" }) }
-    }
+    $Path = "$Path".Replace('/', '\').Trim('\')
+    if (-not (Test-ProfilePath $Path)) { Write-Host "WARNING: '$Path' is not a folder inside a profile, so nothing was removed"; return }
+    $At = "%USERPROFILE%\$Path"
+    Invoke-ForUsers "Remove-$($Path -replace '\W')" @("if exist `"$At`" rd /s /q `"$At`" 2>nul", "if exist `"$At`" del /f /q `"$At`" 2>nul", "if exist `"$At`" exit /b 1")
+    Write-Host "$Path is removed for anyone signed in now, and at the next sign-in for everyone else"
 }
+
+function Set-Pin($Folder) {            # a hidden file held open, so nobody can delete it. A folder with something in it cannot be turned into a link, moved or removed. Dispose() lets go and deletes it. Not Join-Path, which Windows PowerShell cannot use on a \\?\ path
+    try { New-Object IO.FileStream([IO.Path]::Combine($Folder, "MERO-$([guid]::NewGuid()).tmp"), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose) } catch { }
+}
+
+function Clear-Folder($Dir) {          # deletes a folder and all that is in it, and never goes through a link, even if a program still has the folder open. Anything it cannot delete stays
+    $Pin = $null
+    try {
+        if ("$([IO.File]::GetAttributes($Dir))" -notmatch 'ReparsePoint') {
+            $Pin = Set-Pin $Dir
+            if (-not $Pin) { return }
+            if ("$([IO.File]::GetAttributes($Dir))" -notmatch 'ReparsePoint') {    # looked at again now that it cannot change
+                [IO.File]::SetAttributes($Dir, 'Directory')    # Windows does not delete a read-only folder
+                foreach ($One in [IO.Directory]::GetFileSystemEntries($Dir)) {
+                    if ($One -eq $Pin.Name) { continue }
+                    try {
+                        $Is = "$([IO.File]::GetAttributes($One))"
+                        if ($Is -match 'Directory') { Clear-Folder $One; continue }
+                        if ($Is -match 'ReadOnly' -and $Is -notmatch 'ReparsePoint') { [IO.File]::SetAttributes($One, 'Normal') }
+                        [IO.File]::Delete($One)
+                    } catch { }        # carry on with the rest
+                }
+            }
+        }
+    } catch { } finally { if ($Pin) { $Pin.Dispose() } }
+    try { [IO.Directory]::Delete($Dir) } catch { }    # only works if it is empty. If it is a link, only the link goes
+}
+
+function Copy-ToFolder($From, $To) {   # e.g. Copy-ToFolder "$PSScriptRoot\Files\settings.ini" 'C:\ProgramData\App'
+    if (-not [IO.Path]::IsPathRooted($To)) { Write-Host "WARNING: nothing was copied, because $To is not a full path"; return }
+    $Root = [IO.Path]::GetPathRoot($To)
+    $Goal = Join-Path $To (Split-Path $From -Leaf)
+    if (-not (Test-Link $Root $To.Substring($Root.Length))) { New-Item $To -ItemType Directory -Force | Out-Null }
+    $Pin  = Set-Pin $To
+    try {
+        $Link = @(Get-ChildItem -LiteralPath $Goal -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' })
+        if (-not $Pin -or $Link -or (Test-Link $Root $Goal.Substring($Root.Length)) -or (Test-Open $Goal -Above)) { Write-Host "WARNING: nothing was copied to $To, because ordinary users can change that folder or one above it, a link is in the way, or it could not be checked"; return }
+        if (Test-Path -LiteralPath $Goal -PathType Leaf) { [IO.File]::Delete($Goal) }    # a new file, not one a user made earlier
+        Copy-Item -LiteralPath $From $To -Recurse -Force -ErrorAction Stop
+        Write-Host "Copied to $To"
+    }
+    catch   { Write-Host "WARNING: nothing was copied to $To. $_" }
+    finally { if ($Pin) { $Pin.Dispose() } }
+}
+
+function Remove-Folder($Path) {        # e.g. Remove-Folder 'C:\ProgramData\App'. For a folder in a profile use Remove-FromUsers
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $Pin = Set-Pin (Split-Path $Path)
+    try {
+        if (-not $Pin -or (Test-Open $Path -Above)) { Write-Host "WARNING: $Path was not removed, because ordinary users can change a folder above it, or it could not be checked"; return }
+        $Safe = Join-Path $Private ([guid]::NewGuid())
+        New-Item $Safe -ItemType Directory -Force | Out-Null
+        icacls $Safe /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+        $Hold = Join-Path $Safe ([guid]::NewGuid())    # users cannot see this name, so they cannot reach what is inside
+        if ([IO.Path]::GetPathRoot($Path) -ne [IO.Path]::GetPathRoot($Hold)) { $Hold = $Path }    # Windows cannot move a folder to another drive, so it is deleted where it is
+        else { foreach ($Try in 1..5) {    # move it there first, then delete it. If it is a link, only the link moves
+            try { [IO.Directory]::Move($Path, $Hold); $Why = ''; break } catch { $Why = "$($_.Exception.InnerException.Message)"; Start-Sleep 2 }
+        } }
+        if ($Hold -eq $Path) { Clear-Folder $Path }    # while the folder above is still held
+    }
+    finally { if ($Pin) { $Pin.Dispose() } }
+    if ($Why) { Write-Host "WARNING: could not remove $Path, it may be in use. $Why" }
+    elseif (Test-Path -LiteralPath $Hold -PathType Leaf) { [IO.File]::Delete($Hold) }
+    elseif ($Hold -ne $Path) {
+        $Long = "\\?\$Hold"           # copes with paths over 260 characters, where Windows PowerShell allows it
+        Clear-Folder $(if ([IO.Directory]::Exists($Long)) { $Long } else { $Hold })
+    }
+    if ($Hold -eq $Path) {
+        [IO.Directory]::Delete($Safe)
+        Write-Host $(if (Test-Path -LiteralPath $Path) { "WARNING: part of $Path could not be deleted. It may be in use" } else { "Removed $Path" })
+        return
+    }
+    if (Test-Path -LiteralPath $Hold) { Write-Host "WARNING: part of $Path could not be deleted. It was moved to $Safe, so delete it by hand"; return }
+    [IO.Directory]::Delete($Safe)
+    if (-not $Why) { Write-Host "Removed $Path" }
+}
+
+function Protect-Arg($Text) { "$Text" -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1' }    # safe between double quotes on a command line
 
 function Set-UserReg($Key, $Name, $Value, $Type = 'String') {    # e.g. Set-UserReg 'Software\App' 'NoUpdate' 1 'DWord'
     # Anyone signed in gets it now
@@ -219,22 +377,35 @@ function Set-UserReg($Key, $Name, $Value, $Type = 'String') {    # e.g. Set-User
     }
     # Everyone else, and new users, get it once at their next sign-in (Active Setup)
     $Kind  = if ($Type -eq 'DWord') { 'REG_DWORD' } else { 'REG_SZ' }
-    $K, $N, $V = "HKCU\$("$Key".Trim('\'))", "$Name", "$Value" | ForEach-Object { $_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1' }    # so quotes and backslashes arrive as typed
     $Setup = "$ActiveSetup-$("$Key-$Name" -replace '\W')"
     New-Item $Setup -Force | Out-Null
     Set-ItemProperty $Setup '(default)' "$AppName - $Name"
-    Set-ItemProperty $Setup 'StubPath' "reg.exe add `"$K`" /v `"$N`" /t $Kind /d `"$V`" /f"
+    Set-ItemProperty $Setup 'StubPath' "$env:windir\System32\reg.exe add `"$(Protect-Arg "HKCU\$("$Key".Trim('\'))")`" /v `"$(Protect-Arg $Name)`" /t $Kind /d `"$(Protect-Arg $Value)`" /f"
     Set-ItemProperty $Setup 'Version' (Get-Date -Format 'yyyy,M,d,Hmm')    # a new version makes it run again
     Write-Host "Set $Key\$Name for every user"
 }
 
 function Get-Open { if ($CloseApps -join '') { Get-Process $CloseApps -ErrorAction SilentlyContinue } }
 
+function Get-Owner {                   # the people signed in where the app is open, so nobody else is asked. Nothing if it cannot tell
+    $Ids = @((Get-Open).Id | Where-Object { $_ })
+    if (-not $Ids) { return }
+    $All = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    foreach ($In in @($All | Where-Object { $_.ProcessId -in $Ids -and $_.SessionId } | ForEach-Object { $_.SessionId } | Select-Object -Unique)) {
+        $Shell = @($All | Where-Object { $_.SessionId -eq $In -and $_.Name -eq 'explorer.exe' }) + @($All | Where-Object { $_.SessionId -eq $In -and $_.ProcessId -in $Ids }) | Select-Object -First 1    # the desktop first, as the app may run as someone else
+        "$((Invoke-CimMethod -InputObject $Shell -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid)" | Where-Object { $_ -match '^S-1-(5-21|12-1)-[\d-]+$' }
+    }
+}
+
 # The warning window. It runs as the logged-on user so they can see it.
 $Window = @'
-$Say = Import-Clixml "$PSScriptRoot\Message.xml"
-$Title, $Text, $Logo = $Say.Title, $Say.Text, "$PSScriptRoot\Logo.png"
-[int]$Seconds, [int]$DefersLeft, [int]$Done = $Say.Seconds, $Say.DefersLeft, $Say.Done
+$Config     = Get-Content "$PSScriptRoot\Config.json" -Raw -Encoding UTF8 | ConvertFrom-Json    # from a file, so a quote in the app name cannot break it
+$Title      = $Config.Title
+$Text       = $Config.Text
+$Seconds    = [int]$Config.Seconds
+$DefersLeft = [int]$Config.DefersLeft
+$Done       = [int]$Config.Done
+$Logo       = "$PSScriptRoot\Logo.png"
 $Marker = "$PSScriptRoot\Answer.txt"
 function Get-Message {
     if ($Done) { return $Text }        # the 'finished' message has no countdown
@@ -296,33 +467,45 @@ if (-not $Done) { $Form.Add_Shown({ Set-Content $Marker 'S' }) }    # the user c
 [void]$Form.ShowDialog()
 '@
 
-function Show-Window($Text, $Seconds, $DefersLeft = 0, $Done = 0) {    # returns Deferred, Agreed (they pressed Continue or the time ran out) or Unknown
-    $Dir  = "$env:ProgramData\MERO-Deploy-$([guid]::NewGuid())"
-    $Task = "MERO-Deploy-Warning-$(Split-Path $Dir -Leaf)"
-    New-Item $Dir -ItemType Directory | Out-Null    # users can read this folder, and only write to the answer file
-    icacls $Dir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-    Set-Content "$Dir\Answer.txt" 0
-    icacls "$Dir\Answer.txt" /grant '*S-1-5-32-545:(R,W)' | Out-Null
-    Set-Content "$Dir\Warning.ps1" $Window
-    @{ Title = $WindowTitle; Text = $Text; Seconds = $Seconds; DefersLeft = $DefersLeft; Done = $Done } | Export-Clixml "$Dir\Message.xml"    # in a file, so a quote in the app name cannot break the command
-    if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
+function Show-Window($Text, $Seconds, $DefersLeft = 0, $Done = 0, $People) {    # returns Deferred, Agreed (everyone who has it open pressed Continue, or the time ran out) or Unknown
+    if (-not $People) { Write-Host 'It is not known who has the app open, so anyone signed in is asked'; $People = @('S-1-5-32-545') }
+    $Asked = @(foreach ($Who in @($People | Select-Object -Unique)) {
+        $Dir  = "$Private\$([guid]::NewGuid())"    # never writable by users, not even for a moment
+        $Task = "MERO-Deploy-Warning-$(Split-Path $Dir -Leaf)"
+        New-Item $Dir -ItemType Directory -Force | Out-Null    # this person can read this folder, and only write to the answer file. Nobody else can do either
+        icacls $Dir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${Who}:(OI)(CI)RX" | Out-Null
+        Set-Content "$Dir\Answer.txt" 0
+        icacls "$Dir\Answer.txt" /grant "*${Who}:(R,W)" | Out-Null
+        Set-Content "$Dir\Warning.ps1" $Window -Encoding UTF8
+        @{ Title = "$WindowTitle"; Text = "$Text"; Seconds = $Seconds; DefersLeft = $DefersLeft; Done = $Done } | ConvertTo-Json | Set-Content "$Dir\Config.json" -Encoding UTF8
+        if ($Logo) { Copy-Item "$PSScriptRoot\$Logo" "$Dir\Logo.png" -Force -ErrorAction SilentlyContinue }
 
-    # conhost --headless stops a console window flashing up before the warning
-    $Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`""
-    $Principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545'    # the logged-on user
-    $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
-    Start-ScheduledTask $Task
+        # conhost --headless stops a console window flashing up before the warning
+        $Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\Warning.ps1`""
+        $Principal = if ($Who -eq 'S-1-5-32-545') { New-ScheduledTaskPrincipal -GroupId $Who } else { New-ScheduledTaskPrincipal -UserId $Who -LogonType Interactive }
+        $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask $Task -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
+        Start-ScheduledTask $Task
+        [pscustomobject]@{ Who = $Who; Dir = $Dir; Task = $Task }
+    })
 
-    Start-Sleep 3                      # wait until the window closes, the user closes the app or the time runs out
+    Start-Sleep 3                      # wait until the windows close, someone defers, the app is closed or the time runs out
     $Waited = 3
-    while ((Get-ScheduledTask $Task).State -eq 'Running' -and ($Done -or (Get-Open)) -and $Waited -lt ($Seconds + 10)) { Start-Sleep 1; $Waited++ }
-    Stop-ScheduledTask $Task -ErrorAction SilentlyContinue
+    while (@($Asked | Where-Object { (Get-ScheduledTask $_.Task).State -eq 'Running' }) -and ($Done -or (Get-Open)) -and $Waited -lt ($Seconds + 10)) {
+        if ($DefersLeft -gt 0 -and @($Asked | Where-Object { "$(Get-Content "$($_.Dir)\Answer.txt")".Trim() -eq '1' })) { break }
+        Start-Sleep 1; $Waited++
+    }
+    foreach ($One in $Asked) { Stop-ScheduledTask $One.Task -ErrorAction SilentlyContinue }
 
-    $Answer = "$(Get-Content "$Dir\Answer.txt")".Trim()
-    Unregister-ScheduledTask $Task -Confirm:$false
-    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
-    if ($Answer -eq '1') { 'Deferred' } elseif ($Answer -eq 'C') { 'Agreed' } else { 'Unknown' }
+    $Still = if (-not $Done) { @(Get-Owner) }    # someone who closed the app themselves does not need to answer
+    $Said  = @(foreach ($One in $Asked) {
+        $Answer = "$(Get-Content "$($One.Dir)\Answer.txt")".Trim()
+        Unregister-ScheduledTask $One.Task -Confirm:$false
+        Remove-Item $One.Dir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($Answer -eq '1' -and $DefersLeft -gt 0) { 'Deferred' } elseif ($Answer -in '1', 'C') { 'Agreed' } elseif ($Asked.Count -eq 1 -or $One.Who -in $Still) { 'Unknown' }
+    })
+    if (-not $Done -and @($Still | Where-Object { $_ -and $_ -notin $Asked.Who }) -and 'S-1-5-32-545' -notin $Asked.Who) { $Said += 'Unknown' }    # someone else opened it since, and has not been asked
+    if ($Said -contains 'Deferred') { 'Deferred' } elseif ($Said -contains 'Unknown') { 'Unknown' } else { 'Agreed' }
 }
 
 if (-not "$AppName".Trim()) { Write-Host 'AppName is blank, so nothing was changed'; Finish 1 }
@@ -349,9 +532,13 @@ if ($Mode -eq 'Install') {
     if ($Transform -and $File.Extension -eq '.msi' -and -not (Test-Path -LiteralPath "$PSScriptRoot\Files\$Transform")) { Write-Host "Transform $Transform not found in the Files folder, so nothing was changed"; Finish 1 }
 }
 
+# Make sure every old version can be removed safely before anything is closed. This stops here if not
+if ($Mode -eq 'Uninstall') { Remove-App -Check } elseif ($RemoveOld -and $Version) { Remove-App (Get-Ver $Version) -Check }
+
 # Warn the user, let them defer, then close the app
 $WasOpen  = $false
-$DeferKey = "HKLM:\SOFTWARE\MERO-Deploy\$AppName"
+$Asked    = @()
+$DeferKey = "HKLM:\SOFTWARE\MERO-Deploy\$($AppName -replace '[\[\]*?`\\/]', '_')"    # without the characters PowerShell reads as a pattern, or the count is lost
 $Used     = [int](Get-ItemProperty $DeferKey -ErrorAction SilentlyContinue).Defers
 
 if (Get-Open) {
@@ -362,16 +549,17 @@ if (Get-Open) {
         $Doing = if ($Mode -eq 'Install') { 'updating' } else { 'removing' }
         $Text  = "We are $Doing $AppName, but it is open. Please save your work and close it."
         if ($MaxDefers -gt 0 -and $Left -eq 0) { $Text += " This can no longer be deferred." }
-        $Answer = Show-Window $Text $WarnSeconds $Left
+        $Asked  = @(Get-Owner)
+        $Answer = Show-Window $Text $WarnSeconds $Left 0 $Asked
         if ($Answer -eq 'Unknown' -and (Get-Open) -and (Get-Process explorer -ErrorAction SilentlyContinue)) {    # someone is signed in and never answered, so do not close their work
             $Missed = 1 + [int](Get-ItemProperty $DeferKey -ErrorAction SilentlyContinue).Missed
             if (-not (Test-Path $DeferKey)) { New-Item $DeferKey -Force | Out-Null }
             Set-ItemProperty $DeferKey Missed $Missed
-            if ($MaxMissed -le 0 -or $Missed -lt $MaxMissed) {
-                Write-Host "WARNING: the warning was not shown, or closed without an answer, so $AppName was left open. Times so far: $Missed"
+            if ($MaxMissed -lt 1 -or $Missed -lt $MaxMissed) {
+                Write-Host "WARNING: the warning was not shown, or closed without an answer, so $AppName was left open. Times so far: $Missed$(if ($MaxMissed -gt 0) { " of $MaxMissed" })"
                 Finish $DeferCode
             }
-            Write-Host "WARNING: nobody answered $Missed warnings, so $AppName is being closed"
+            Write-Host "WARNING: nobody answered $Missed warnings, so $AppName is being closed, as MaxMissed says"
         }
         if ($Answer -eq 'Deferred' -and $Left -gt 0) {
             if (-not (Test-Path $DeferKey)) { New-Item $DeferKey -Force | Out-Null }
@@ -384,14 +572,19 @@ if (Get-Open) {
 }
 
 if ($Mode -eq 'Install') {
+    Remove-Item "$ActiveSetup-Remove-*" -Recurse -Force -ErrorAction SilentlyContinue    # an earlier uninstall must not clear up after this install
     . $BeforeInstall
     if ($RemoveOld -and $Version) { Remove-App (Get-Ver $Version) }
     elseif ($RemoveOld) { Write-Host 'Version is blank, so it is not known which ones are old. None were removed first' }
 
-    $LogKind = if ((Hide-Secret $InstallArgs) -ne $InstallArgs) { '/le' } else { '/l*v' }    # the full MSI log would show a password or key, so then log errors only
+    if ($File.Extension -eq '.msi' -and $InstallArgs -match '^\s*[/-]') { Write-Host "NOTE: InstallArgs starts with a switch, which is for an .exe, so all of it was ignored: $(Hide-Value $InstallArgs)" }
+    $MsiLog  = "$LogDir\$($AppName -replace '\W','_')_msi.log"
+    $Extra   = if ($InstallArgs -notmatch '^\s*[/-]') { $InstallArgs }
+    $LogPart = if ($FullMsiLog -or (-not $Transform -and (Hide-Value $Extra) -eq "$Extra")) { "/l*v `"$MsiLog`"" }    # Windows writes every setting into an .msi log, and a failed step can write its own command there, so there is only a log when nothing is hidden. A transform can hold a key too
+    if ($File.Extension -eq '.msi' -and $LogPart)     { Set-Content $MsiLog ''; Protect-Log $MsiLog }
+    elseif ($File.Extension -eq '.msi')               { Remove-Item $MsiLog -Force -ErrorAction SilentlyContinue; Write-Host 'No .msi log is written, because there is a transform or a setting whose value is hidden. To find out why an install fails, set $FullMsiLog to $true while you test' }
     $Mst = if ($Transform) { 'TRANSFORMS="{0}\Files\{1}"' -f $PSScriptRoot, $Transform }
-    if ($File.Extension -eq '.msi' -and $InstallArgs -match '^\s*[/-]') { Write-Host "Ignored InstallArgs '$(Hide-Secret $InstallArgs)'. An .msi takes NAME=value settings, not switches" }
-    if ($File.Extension -eq '.msi') { Run 'msiexec.exe' "/i `"$($File.FullName)`" $Mst $(if ($InstallArgs -notmatch '^\s*[/-]') { $InstallArgs }) /qn /norestart $LogKind `"$LogDir\$($AppName -replace '\W','_')_msi.log`"" }
+    if ($File.Extension -eq '.msi') { Run 'msiexec.exe' "/i `"$($File.FullName)`" $Mst $Extra /qn /norestart $LogPart" }
     else                            { Run $File.FullName $InstallArgs }
 
     # Check it the same way as Detect.ps1, so this and Intune agree. Some apps take a moment to be listed
@@ -410,9 +603,10 @@ if ($Mode -eq 'Install') {
 }
 
 if ($Mode -eq 'Uninstall') {
+    Remove-Item "$ActiveSetup-*" -Recurse -Force -ErrorAction SilentlyContinue    # stop setting it for new users
+    if ($AppId) { Remove-Item "$Private\$AppId" -Recurse -Force -ErrorAction SilentlyContinue }
     . $BeforeUninstall
     Remove-App
-    Remove-Item "$ActiveSetup-*" -Recurse -Force -ErrorAction SilentlyContinue    # stop setting it for new users
     . $AfterUninstall
 }
 
@@ -421,11 +615,11 @@ Remove-Item $DeferKey -ErrorAction SilentlyContinue    # done - reset the defer 
 # Installs made by one user, for themselves, cannot be removed from here - say so in the log
 Get-ItemProperty 'Registry::HKEY_USERS\*\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
     Where-Object { Test-AppName $_ $AppName $Branch } |
-    ForEach-Object { Write-Host "WARNING: per-user install still here: $($_.DisplayName) $($_.DisplayVersion) in $($_.InstallLocation)" }
+    ForEach-Object { $Line = "$($_.DisplayName) $($_.DisplayVersion) in $($_.InstallLocation)" -replace '[\p{C}\u2028\u2029]', ' '; Write-Host "WARNING: per-user install still here: $($Line.Substring(0, [Math]::Min($Line.Length, 300)))" }    # a user wrote this text, so keep it to one line
 
 # Tell the user it has finished, if their app was closed
 if ($WasOpen -and $DoneSeconds -gt 0) {
     $Text = if ($Mode -eq 'Install') { $(if ($Code) { "$AppName will finish updating when you restart your PC." } else { "$AppName has been updated. You can open it again." }) } else { "$AppName has been removed." }
-    Show-Window $Text $DoneSeconds 0 1 | Out-Null
+    Show-Window $Text $DoneSeconds 0 1 $Asked | Out-Null
 }
 Finish $Code
