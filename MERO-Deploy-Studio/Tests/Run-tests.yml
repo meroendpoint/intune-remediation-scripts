@@ -1,0 +1,37 @@
+# Runs the tests on Windows PowerShell 5.1 each time Studio changes. The three run side by side.
+# To turn it on, copy this file to .github/workflows/ in the repository.
+name: MERO Deploy Studio tests
+on:
+  push:
+    paths: ['MERO-Deploy-Studio/**']
+  pull_request:
+    paths: ['MERO-Deploy-Studio/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The checks on Windows PowerShell 5.1, real installs on this throwaway machine, and every window opened and pressed
+        test: [Test-Studio, Test-OnWindows, Test-Window]
+    name: ${{ matrix.test }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: ${{ matrix.test }}
+        shell: powershell
+        env:
+          MERO_PICTURES: ${{ runner.temp }}\Pictures
+        run: |
+          $More = if ('${{ matrix.test }}' -eq 'Test-Window') { @{ Pictures = $env:MERO_PICTURES } } else { @{} }
+          & ".\MERO-Deploy-Studio\Tests\${{ matrix.test }}.ps1" @More
+          exit $LASTEXITCODE
+      - name: Keep the pictures of the windows
+        if: always() && matrix.test == 'Test-Window'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows
+          path: ${{ runner.temp }}/Pictures
+          if-no-files-found: ignore
