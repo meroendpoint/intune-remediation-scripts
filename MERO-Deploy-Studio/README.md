@@ -17,7 +17,7 @@
 | Test in Sandbox | Installs and uninstalls it in a throwaway copy of Windows |
 | Wrap for Intune | Makes the `.intunewin` with Microsoft's own tool, with the check report and Intune details beside it |
 | Add to Intune | Every setting to type into Intune, each with a copy button, and the **Recipe**: a handover document with your company logo |
-| More | Update a package to a new version, make a removal package, test an upgrade, extract a self-extracting `.exe`, add or make an MST transform, make Intune Remediations scripts |
+| More | Update a package to a new version, make a removal package, test an upgrade, extract a self-extracting `.exe`, edit an MSI's properties, add or make an MST transform, make Intune Remediations scripts |
 
 ## MSI files and MST transforms
 
@@ -28,6 +28,14 @@ Some MSI files install nothing when they run silently, and still return exit cod
 - which settings it accepts
 
 Put settings on the install line, use an MST you already have, or let Studio make an MST from your settings.
+
+**Edit MSI properties** (under More, or at the bottom of Edit script) lists the Property table, much like Orca does. Change, add or take out a property and press **Save as MST**. It has tick boxes for three common jobs:
+
+- leave out the desktop shortcut
+- turn off auto-update, if the MSI has a setting for it
+- install to another folder
+
+The vendor's MSI is never touched, and the properties that say which app it is, such as `ProductCode`, are locked.
 
 ## Remove old versions with Intune Remediations
 
@@ -109,6 +117,17 @@ Allow for the whole job in Intune. A 15 minute warning and a 40 minute limit lea
 - An .msi only gets its own log when nothing is hidden and there is no transform, because Windows writes every setting into that log
 
 Keep Studio and your packages in a folder that only you and administrators can change. Check package warns if other people can.
+
+## What changed in 7.5
+
+Packages need nothing done.
+
+- New: **Edit MSI properties**. See and change the Property table of an MSI, a bit like Orca, and save it as an MST. It can change mixed-case properties too, which cannot be set on the install line
+- New: tick boxes in it for leaving out the desktop shortcut, turning off auto-update and changing the install folder
+- New: Check package says what an MST changes, by name
+- Changed: when a setting goes into an MST, it comes out of the install box, because the install box would win
+- Changed: a value with a `'` in it can now go in an MST
+- Changed: Studio reads every MST back before it saves it. Some MSI files are faulty inside, and changing one setting then wipes another. If that happens, nothing is saved and it tells you which
 
 ## What changed in 7.4
 
