@@ -205,7 +205,7 @@ try {
 finally { foreach ($Name in $Fakes.Keys) { Microsoft.PowerShell.Management\Remove-Item "function:$Name" } }
 
 # ---- Part 2: Studio's own functions ----
-$Need = '$Shared', '$Matching', '$OldCommon', '$OldRemoval', '$UserRemoval', '$Detect', '$DetectGone', '$SandboxTest', '$Slots', '$Jobs', '$Own', '$Junk', '$NameFormat', '$RunFile', '$Rows', '$Intune', '$MsiTrouble'
+$Need = '$Shared', '$Matching', '$OldCommon', '$OldRemoval', '$UserRemoval', '$Detect', '$DetectGone', '$SandboxTest', '$Slots', '$Jobs', '$Own', '$Junk', '$NameFormat', '$RunFile', '$Rows', '$Intune', '$MsiTrouble', '$MsiPair', '$MsiLocked', '$UpdateOn', '$UpdateOff'
 $Code = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-Studio.ps1'))
 $Tree = [Management.Automation.Language.Parser]::ParseInput($Code, [ref]$null, [ref]$null).EndBlock.Statements
 $Load = foreach ($Part in $Tree) {
@@ -485,6 +485,62 @@ $Kept2 = Read-Script (Get-ChildItem -LiteralPath $Again -Filter 'MERO-Deploy-*.p
 Check 'A removal package made again keeps your steps and settings' ($Kept2.WarnSeconds -eq 60 -and $Kept2.AfterUninstall -match 'mine')
 $Folder = $Was3
 Check 'A removal package keeps to its release line' ($Was.RemoveOnly -and $Was.Branch -eq '6.0')
+
+# The Property table of an .msi, and the tick boxes for common jobs
+$Keep = ${function:Get-MsiRows}
+$Rules = ${function:New-MsiTransform}
+$Msi = @{
+    Property  = @('AUTOUPDATE', '1'), @('THEME', 'light'), @('InstallDir', 'x'), @('ProductName', 'Contoso'), @('ENABLEUPDATES', 'True'), @('SecureCustomProperties', 'NOUPDATE;OLDER'), @('WIXUI_INSTALLDIR', 'APPROOT')
+    Directory = @('TARGETDIR', ''), @('DesktopFolder', 'TARGETDIR'), @('MyDesk', 'DesktopFolder'), @('Menu', 'TARGETDIR'), @('APPROOT', 'TARGETDIR'), @('INSTALLDIR', 'TARGETDIR')
+    Shortcut  = @('One', 'DesktopFolder'), @('Two', 'Menu'), @('Three', 'MyDesk')
+}
+function Get-MsiRows($Path, $Query, $Columns, $Mst) {
+    [void]($Query -match 'FROM `(\w+)'); $Table = $Matches[1]
+    foreach ($Row in $Msi[$Table]) {
+        if ($Mst -and $Table -eq 'Property' -and $Row[0] -ceq 'THEME') { , @('THEME', 'dark'); continue }
+        if ($Mst -and (($Table -eq 'Shortcut' -and $Row[1] -ne 'Menu') -or $Row[0] -eq 'ENABLEUPDATES')) { continue }
+        , @($Row)
+    }
+}
+$Props = Get-MsiProperty 'a.msi'
+Check 'The Property table is read, and names that differ only by capitals stay apart' ($Props.Count -eq 7 -and $Props['InstallDir'] -eq 'x' -and -not $Props.ContainsKey('INSTALLDIR')) "$($Props.Count)"
+Check 'Only the desktop shortcuts are found, in folders inside the desktop too' ((@(Get-MsiDesktop 'a.msi') -join ',') -eq 'One,Three') (@(Get-MsiDesktop 'a.msi') -join ',')
+$Off = Get-MsiUpdate $Props
+Check 'Auto-update settings are found, and turned off the way each one is written' ($Off.Count -eq 3 -and $Off.AUTOUPDATE -eq '0' -and $Off.ENABLEUPDATES -eq 'false' -and $Off.NOUPDATE -eq '1') (($Off.Keys | ForEach-Object { "$_=$($Off[$_])" }) -join ' ')
+foreach ($One in 'UPGRADECODE', 'LASTUPDATED', 'UPDATEURL', 'ARPURLUPDATEINFO', 'UPDATESERVER') { Check "$One is not taken for an auto-update setting" (-not (Get-MsiUpdate @{ $One = '1' }).Count) }
+foreach ($One in @('DISABLEAUTOUPDATE', '1'), @('AUTO_UPDATE', '0'), @('CHECKFORUPDATES', '0'), @('DISABLE_UPDATES', '1'), @('AUTOUPDATE_ENABLED', '0')) { Check "$($One[0]) is an auto-update setting, off = $($One[1])" ((Get-MsiUpdate @{ $One[0] = '' })[$One[0]] -eq $One[1]) }
+Check 'The install folder setting comes from the .msi itself first' ((Get-MsiFolder 'a.msi' $Props) -eq 'APPROOT' -and (Get-MsiFolder 'a.msi' @{}) -eq 'INSTALLDIR')
+$Said = @(Get-MstNote 'a.msi' 'b.mst') -join '. '
+Check 'The report says what a transform changes, by name only' ($Said -eq 'It sets THEME. It takes out ENABLEUPDATES. It leaves out the desktop shortcut') $Said
+
+$Before = $Folder, $Pack, $File
+$Folder = Join-Path (Join-Path $Temp 'Msi_Edit_v1.0_x64_r1') 'Package'
+$null = New-Item (Join-Path $Folder 'Files') -ItemType Directory -Force
+$null = New-Item (Join-Path (Split-Path $Folder) 'Source') -ItemType Directory -Force
+$File = Join-Path $Folder 'MERO-Deploy-Contoso.ps1'
+Copy-Item (Join-Path $Template 'MERO-Deploy-App.ps1') $File
+[IO.File]::WriteAllText((Join-Path $Folder 'Files/app.msi'), 'x')
+Write-Script $File @{ InstallArgs = "'THEME=light INSTALLLEVEL=3 KEY=`"a b`"'"; Installer = "'app.msi'" }
+$Pack = @{ App = 'Contoso App'; Script = 'MERO-Deploy-Contoso.ps1'; Installer = Get-Item (Join-Path $Folder 'Files/app.msi'); Set = Read-Script $File }
+$Sent = $null
+function New-MsiTransform($Path, $Settings, $Mst, $Base, $Change, $Drop) { $script:Sent = @{ Base = $Base; Change = $Change; Drop = $Drop }; [IO.File]::WriteAllText($Mst, 'mst') }
+$Made = Save-MsiChange @{ THEME = "It's [x]"; KEY = ''; SiteName = 'A' } @('One')
+$Now  = Read-Script $File
+Check 'Saved properties go in an .mst that the script applies' ($Made -eq 'ContosoApp.mst' -and $Now.Transform -eq $Made -and $Sent.Change.THEME -eq "It's [x]" -and "$($Sent.Drop)" -eq 'One' -and -not $Sent.Base) "$Made $($Now.Transform)"
+Check 'And come out of the install box, which would win. The rest stays there' ($Now.InstallArgs -eq 'INSTALLLEVEL=3') $Now.InstallArgs
+Check 'The .mst is on the list of known files' ((Read-Hash (Split-Path $Folder)).ContainsKey('ContosoApp.mst'))
+$null = Save-MsiChange @{ THEME = 'dark' }
+Check 'A second change is added to the first' ($Sent.Base -like '*ContosoApp.mst') $Sent.Base
+foreach ($One in @(@{ ProductCode = 'x' }, 'which app'), @(@{ upgradecode = 'x' }, 'which app'), @(@{ 'BAD NAME' = 'x' }, 'not a name'), @(@{ '1ST' = 'x' }, 'not a name'), @(@{ OK = "a$([char]7)" }, 'hidden character'), @(@{}, 'Nothing has been changed')) {
+    $Why = ''; try { $null = Save-MsiChange $One[0] } catch { $Why = "$_" }
+    Check "Not saved: $($One[0].Keys) $($One[1])" ($Why -match $One[1]) $Why
+}
+Remove-Item (Join-Path $Folder 'Files/ContosoApp.mst')
+$Why = ''; try { $null = Save-MsiChange @{ THEME = 'x' } } catch { $Why = "$_" }
+Check 'If the transform it uses has gone, nothing is saved' ($Why -match 'is not in the Files folder') $Why
+${function:Get-MsiRows} = $Keep; ${function:New-MsiTransform} = $Rules
+$Folder, $Pack, $File = $Before
+Check 'The window for it is well made' $(try { $null = [xml]([regex]::Match($StudioText, "(?s)\`$MsiXaml = @'\r?\n(.*?)\r?\n'@").Groups[1].Value.Replace('%HEAD%', 'xmlns="a" xmlns:x="b"').Replace('%RES%', '')); $true } catch { $false })
 
 # Remediations keep secrets out of what Intune shows
 $Set  = @{ AppName = 'Contoso'; Version = '2.0'; Branch = ''; UninstallArgs = '/S PASSWORD=hunter2'; CloseApps = ''; NeedNew = 'Yes'; ReportOnly = 'Yes'; Developer = '' }

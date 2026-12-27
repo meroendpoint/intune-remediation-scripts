@@ -283,7 +283,7 @@ if (-not $Fails) {
 # ---- More ----
 function Menu { Click $UI.More; Rest 400; $All = @($MoreMenu.Items | Where-Object { $_.Tag } | ForEach-Object { "$($_.Header)=$($_.IsEnabled)" }) -join '; '; $MoreMenu.IsOpen = $false; Rest; $All }
 $LabItems = Menu
-Check 'More holds every tool' (@($MoreMenu.Items | Where-Object { $_.Tag }).Count -eq $MoreItems.Count -and $MoreItems.Count -eq 12) $LabItems
+Check 'More holds every tool' (@($MoreMenu.Items | Where-Object { $_.Tag }).Count -eq $MoreItems.Count -and $MoreItems.Count -eq 13) $LabItems
 Check 'For an .exe, the transform tools are greyed and say why' ($LabItems -match 'Add a transform \(\.mst\)\.\.\.=False; Make a transform from the settings \(only for an \.msi\)=False') $LabItems
 
 # ---- A folder of packages ----
@@ -296,6 +296,92 @@ Check 'Pressing a name opens that package' ($UI.Route.IsVisible -and $UI.Title.T
 $LabItems = Menu
 Check 'For an .msi, a transform can be added' ($LabItems -match 'Add a transform \(\.mst\)\.\.\.=True; Make a transform from the settings \(not needed[^=]*=False') $LabItems
 Tint 'dark'; Snap $UI.Window '14-msi-dark'; Tint 'light'
+
+# ---- MSI properties: a real .msi, a real .mst, and nothing is installed ----
+$LabMsi = Join-Path $LabReal 'northwind-1.0.0.msi'
+$LabSet = Get-Suggestion $LabMsi; $LabSet.CloseApps = 'northwind'; $LabSet.InstallArgs = 'THEME=blue INSTALLLEVEL=1'
+$LabNotes = New-Package $LabMsi $LabSet (Join-Path $LabDir 'Notes')
+Open-Folder $LabNotes; Click $UI.StopEdit; Rest
+Check 'For an .msi, Edit script has a button for its properties in place of the switch search' ((Feet) -match 'MSI properties' -and (Feet) -notmatch 'Look up switch') (Feet)
+$LabVendor = $Pack.Installer.FullName; $LabHash = (Get-FileHash -LiteralPath $LabVendor).Hash
+$LabTemp = @(Get-ChildItem $env:TEMP -Filter 'MERO-*.ms?').Count
+function RowBox($Box, $Name) { @(Parts $Box | Where-Object { $_ -is [Windows.Controls.TextBox] -and [Windows.Automation.AutomationProperties]::GetName($_) -eq "Value of $Name" })[0] }
+function Seen($Box) { @(Parts $Box | Where-Object { $_ -is [Windows.Controls.TextBox] -and $_.IsVisible } | ForEach-Object { [Windows.Automation.AutomationProperties]::GetName($_) -replace '^Value of ' }) }
+$script:Lab = @{}
+Later {
+    param($Box)
+    $Lab.Ok = $Box.FindName('Ok').IsEnabled; $Lab.Seen = Seen $Box; $Lab.Text = Words $Box
+    $Lab.Jobs = @('Desk', 'Auto', 'Dir' | ForEach-Object { "$($Box.FindName($_).IsEnabled)" }) -join ' '
+    Snap $Box '17-properties-light'
+    $All = $Box.FindName('All'); $All.IsChecked = $true; Click $All; Rest 80; $Lab.Every = Seen $Box; $Lab.Lock = (RowBox $Box 'ProductCode').IsReadOnly
+    $Box.FindName('Find').Text = 'site'; Rest 80; $Lab.Found = @(Seen $Box | Where-Object { $_ -in $Lab.Every -and $_ -notlike '* *' }) -join ','; $Box.FindName('Find').Text = ''
+    (RowBox $Box 'SiteName').Text = "It's [mine] & `"yours`""
+    foreach ($One in 'Desk', 'Auto', 'Dir') { $Tick = $Box.FindName($One); $Tick.IsChecked = $true; Click $Tick }
+    $Box.FindName('DirText').Text = 'C:\Apps\Notes'
+    $Box.FindName('NewName').Text = 'COMPANYNAME'; $Box.FindName('NewValue').Text = 'Contoso'; Click $Box.FindName('Add'); Rest 80
+    (RowBox $Box 'ARPNOMODIFY').Text = ''
+    $Lab.Count = $Box.FindName('Total').Text; $Lab.Auto = (RowBox $Box 'AUTOUPDATE').Text
+    Snap $Box '18-properties-changed-light'
+    Later { param($Box) $script:Lab.Done = Words $Box; [void](Press $Box 'OK') }
+    Click $Box.FindName('Ok')
+}
+Invoke-Press 'props'; Rest
+Check 'The window lists the properties an install can be given, and Save waits for a change' (-not $Lab.Ok -and 'AUTOUPDATE' -in $Lab.Seen -and 'THEME' -in $Lab.Seen -and 'SiteName' -notin $Lab.Seen -and $Lab.Text -match 'Nothing changed yet') ($Lab.Seen -join ', ')
+Check 'Show every property lists the rest too, and the ones that say which app it is are locked' ('SiteName' -in $Lab.Every -and 'ProductCode' -in $Lab.Every -and $Lab.Lock) ($Lab.Every -join ', ')
+Check 'Find narrows the list' ($Lab.Found -eq 'SiteName') $Lab.Found
+Check 'All three common jobs can be ticked for this .msi' ($Lab.Jobs -eq 'True True True') $Lab.Jobs
+Check 'Ticking auto-update fills in its value, and the changes are counted' ($Lab.Auto -eq '0' -and $Lab.Count -eq '6 changes to save') "$($Lab.Auto) / $($Lab.Count)"
+$LabMst = Join-Path (Split-Path $LabVendor) "$($Pack.Set.Transform)"
+Check 'Save makes the .mst and points the script at it' ($Pack.Set.Transform -like 'Northwind*.mst' -and (Test-Path -LiteralPath $LabMst) -and $Lab.Done -match 'Made Northwind' -and $Stop -eq 'Edit') "$($Pack.Set.Transform) / $($Lab.Done)"
+$LabNow = Get-MsiProperty $LabVendor $LabMst
+Check 'With the .mst on it, the .msi has every change, quotes and brackets too' ($LabNow['AUTOUPDATE'] -eq '0' -and $LabNow['SiteName'] -ceq "It's [mine] & `"yours`"" -and $LabNow['COMPANYNAME'] -eq 'Contoso' -and $LabNow['INSTALLDIR'] -eq 'C:\Apps\Notes' -and -not $LabNow.ContainsKey('ARPNOMODIFY') -and $LabNow['THEME'] -eq 'light') (($LabNow.Keys | Sort-Object | ForEach-Object { "$_=$($LabNow[$_])" }) -join '; ')
+Check 'The desktop shortcut goes and the Start menu one stays' (@(Get-MsiDesktop $LabVendor).Count -eq 1 -and @(Get-MsiDesktop $LabVendor $LabMst).Count -eq 0 -and @(Get-MsiRows $LabVendor 'SELECT `Shortcut` FROM `Shortcut`' 1 $LabMst).Count -eq 1)
+Check 'The .mst fits the .msi, and the vendor''s file is the same as before' ((Test-MsiTransform $LabVendor $LabMst) -and (Get-FileHash -LiteralPath $LabVendor).Hash -eq $LabHash)
+Check 'Settings it did not change stay in the install box' ($Pack.Set.InstallArgs -eq 'THEME=blue INSTALLLEVEL=1') $Pack.Set.InstallArgs
+$LabRow = @($Rows | Where-Object { $_.Text -like 'The transform: *' })[0]
+Check 'Check package says what the .mst does, by name, and finds nothing to fix' ($LabRow.Text -match 'sets AUTOUPDATE, COMPANYNAME, INSTALLDIR, SiteName\. It takes out ARPNOMODIFY\. It leaves out the desktop shortcut' -and -not $Fails) "$($LabRow.Text) / $(@($Rows | Where-Object { $_.State -eq 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')"
+Check 'Nothing is left behind in Temp' (@(Get-ChildItem $env:TEMP -Filter 'MERO-*.ms?').Count -eq $LabTemp)
+
+$script:Lab = @{}
+Tint 'dark'
+Later {
+    param($Box)
+    $Lab.Text = Words $Box
+    $Lab.Desk = "$($Box.FindName('Desk').IsChecked) $($Box.FindName('Desk').IsEnabled)"; $Lab.Auto = $Box.FindName('Auto').IsChecked; $Lab.Dir = $Box.FindName('DirText').Text; $Lab.Ok = $Box.FindName('Ok').IsEnabled
+    $Box.Width = 900; $Box.Height = 520; Rest 120; $Lab.Tall = $Box.FindName('Scroll').ActualHeight; Snap $Box '19-properties-dark'
+    $Tick = $Box.FindName('Auto'); $Tick.IsChecked = $false; Click $Tick
+    (RowBox $Box 'THEME').Text = 'green'
+    Later { param($Box) $script:Lab.Done = Words $Box; [void](Press $Box 'OK') }
+    Click $Box.FindName('Ok')
+}
+Invoke-Press 'props'; Rest; Tint 'light'
+Check 'Opened again, it shows what the .mst already does' ($Lab.Desk -eq 'True False' -and $Lab.Auto -and $Lab.Dir -eq 'C:\Apps\Notes' -and -not $Lab.Ok -and $Lab.Text -match 'already leaves it out') "$($Lab.Desk) $($Lab.Auto) $($Lab.Dir) $($Lab.Ok)"
+$LabNow = Get-MsiProperty $LabVendor $LabMst
+Check 'In the smallest window there is still room for the list' ($Lab.Tall -gt 120) $Lab.Tall
+Check 'A second save adds to the .mst and keeps the rest' ($LabNow['AUTOUPDATE'] -eq '1' -and $LabNow['THEME'] -eq 'green' -and $LabNow['COMPANYNAME'] -eq 'Contoso' -and @(Get-MsiDesktop $LabVendor $LabMst).Count -eq 0) (($LabNow.Keys | Sort-Object | ForEach-Object { "$_=$($LabNow[$_])" }) -join '; ')
+Check 'THEME came out of the install box, because the .mst now sets it' ($Pack.Set.InstallArgs -eq 'INSTALLLEVEL=1') $Pack.Set.InstallArgs
+$script:Lab = @{}
+Later {
+    param($Box)
+    (RowBox $Box 'THEME').Text = 'red'
+    Later { param($Box) $script:Lab.Ask = Words $Box; [void](Press $Box 'No') }
+    $Box.Close(); $Lab.Still = $Box.IsVisible
+    Later { param($Box) [void](Press $Box 'Yes') }
+    $Box.Close(); $Lab.Gone = -not $Box.IsVisible
+}
+Invoke-Press 'props'; Rest
+Check 'Closing it with changes asks first, and nothing is saved' ($Lab.Ask -match 'without saving' -and $Lab.Still -and $Lab.Gone -and (Get-MsiProperty $LabVendor $LabMst)['THEME'] -eq 'green') "$($Lab.Ask) $($Lab.Still) $($Lab.Gone)"
+Later { param($Box) $script:LabText = Words $Box; [void](Press $Box 'OK') }
+Invoke-Press "more:$([array]::IndexOf($MoreItems, @($MoreItems | Where-Object { $_[0] -eq 'Make a transform from the settings' })[0]))"; Rest
+Check 'Make a transform from the settings still works, and adds to the same .mst' ((Get-MsiProperty $LabVendor $LabMst)['INSTALLLEVEL'] -eq '1' -and (Get-MsiProperty $LabVendor $LabMst)['THEME'] -eq 'green' -and -not $Pack.Set.InstallArgs) "$LabText / $($Pack.Set.InstallArgs)"
+
+# A faulty .msi, where changing one setting wipes another that has the same value. Studio must notice and save nothing
+$LabMsi = Join-Path $LabReal 'northwind-faulty.msi'
+$LabSet = Get-Suggestion $LabMsi; $LabSet.CloseApps = 'northwind'
+Open-Folder (New-Package $LabMsi $LabSet (Join-Path $LabDir 'Faulty')); Rest
+$LabText = ''; try { $null = Save-MsiChange @{ AUTOUPDATE = '0'; ARPNOMODIFY = '' } } catch { $LabText = "$_" }
+Check 'With a faulty .msi, a change that would spill into another setting is not saved' ($LabText -match 'fault inside it' -and $LabText -match 'ALLUSERS' -and -not @(Get-ChildItem $Pack.Installer.DirectoryName -Filter *.mst).Count -and -not (Read-Script (Join-Path $Folder $Pack.Script)).Transform) $LabText
+Open-Folder $LabTwo; Rest
 
 # ---- Edge cases: packages that are broken, missing or oddly named ----
 $LabOdd = Join-Path $LabDir "It's [odd] & café #1"
