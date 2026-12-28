@@ -11,7 +11,7 @@
 .NOTES
     Company:        MERO Corporation
     Author:         MERO Endpoint
-    Version:        2.0
+    Version:        2.1
 #>
 param([string]$Root = (Split-Path $PSScriptRoot), [string]$Pictures = (Join-Path $env:TEMP 'MERO-Pictures'), [switch]$Force)
 if ($env:GITHUB_ACTIONS -ne 'true' -and -not $Force) { Write-Host 'This opens windows and presses their buttons by itself. Use -Force.'; exit 1 }
@@ -300,7 +300,7 @@ if (-not $Fails) {
 # ---- More ----
 function Menu { Click $UI.More; Rest 400; $All = @($MoreMenu.Items | Where-Object { $_.Tag } | ForEach-Object { "$($_.Header)=$($_.IsEnabled)" }) -join '; '; $MoreMenu.IsOpen = $false; Rest; $All }
 $LabItems = Menu
-Check 'More holds every tool' (@($MoreMenu.Items | Where-Object { $_.Tag }).Count -eq $MoreItems.Count -and $MoreItems.Count -eq 16) $LabItems
+Check 'More holds every tool' (@($MoreMenu.Items | Where-Object { $_.Tag }).Count -eq $MoreItems.Count -and $MoreItems.Count -eq 17) $LabItems
 Check 'For an .exe, the transform tools are greyed and say why' ($LabItems -match 'Add a transform \(\.mst\)\.\.\.=False; Make a transform from the settings \(only for an \.msi\)=False') $LabItems
 
 # ---- Help, About, the app list, and remembering an app ----
@@ -483,6 +483,86 @@ $LabGone = @(0, 1 | Where-Object { $Found[$_].Folder -like '*Fabrikam*' })[0]
 [void](Hit $UI.Body "pack:$LabGone"); Rest
 Check 'A package that moved after a folder check says so and leaves the list up' ($LabText -match 'Cannot find|does not exist' -and $Whole -and -not $UI.Route.IsVisible) "$LabText / $Whole"
 Open-Folder $LabOne; Rest
+
+# ---- Scripts and Remediations ----
+Open-Folder $LabOne; Rest
+$LabJobs = Join-Path $LabDir 'Jobs'; $null = New-Item $LabJobs -ItemType Directory -Force
+function Select-Folder { $script:LabPick }
+function Fill-In($Box, $Words, $Picks) {    # types into the boxes of a form, in order, and presses the choices
+    $Num = 0
+    foreach ($One in @(Parts $Box | Where-Object { $_ -is [Windows.Controls.TextBox] })) { if ($Num -lt $Words.Count) { $One.Text = $Words[$Num] }; $Num++ }
+    foreach ($Word in $Picks) { $Radio = @(Parts $Box | Where-Object { $_ -is [Windows.Controls.RadioButton] -and "$($_.Content)" -eq $Word })[0]; if ($Radio) { $Radio.IsChecked = $true } }
+}
+$LabRow = "more:$([array]::IndexOf($MoreItems, @($MoreItems | Where-Object { $_[0] -like 'Scripts and Remediations*' })[0]))"
+Invoke-Press $LabRow; Rest 400
+Check 'Scripts and Remediations asks which kind first' ((Words $UI.Body) -match 'Proactive Remediation' -and (Words $UI.Body) -match 'Platform Script' -and -not $UI.Route.IsVisible -and (Feet) -eq 'Back') "$(Feet)"
+Check 'Nothing is cut off on that page' (-not (Cut)) ((Cut) -join ' | ')
+Snap $UI.Window '30-choose-light'; Tint 'dark'; Snap $UI.Window '30-choose-dark'; Tint 'light'
+[void](Hit $UI.Foot 'job:back'); Rest
+Check 'Back goes back to the package that was open' ($UI.Title.Text -like 'contoso*' -and $UI.Route.IsVisible -and $UI.StopWrap.IsVisible) $UI.Title.Text
+Invoke-Press $LabRow; Rest
+$script:LabPick = $LabJobs
+Later { param($Box) Fill-In $Box @('Turn off TLS 1.0 and 1.1', 'Kevin') @('Detect and remediate'); Snap $Box '31-newjob-light'; [void](Press $Box 'Choose where to save') }
+[void](Hit $UI.Body 'job:pair'); Rest 1200
+Check 'A new job opens on Build, with four stops and no Wrap' ($Stop -eq 'Edit' -and $UI.Title.Text -eq 'Turn off TLS 1.0 and 1.1' -and -not $UI.StopWrap.IsVisible -and $UI.WordEdit.Text -eq 'Build' -and $UI.Body.IsVisible -and (Words $UI.Body) -match 'Nothing on the list yet') "$Stop $($UI.Title.Text)"
+Snap $UI.Window '32-build-empty-light'
+$LabKey = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Client'
+Later { param($Box) Snap $Box '33-registry-empty-light'; Fill-In $Box @('Computer\HKEY_CURRENT_USER\Software\Bentley') @('Remove a whole key'); Rest 100; $script:LabKeyForm = "$(Words $Box) / $(@(Parts $Box | Where-Object { $_ -is [Windows.Controls.TextBox] -and $_.IsVisible }).Count)"; Snap $Box '33-registry-key-light'; Fill-In $Box @('Computer\HKEY_CURRENT_USER\Software\Bentley\ProjectWise\NetworkConfig\Dns', 'test') @('Remove a value'); Rest 100; Snap $Box '33-registry-value-light'; Fill-In $Box @($LabKey, 'Enabled', '0') @('Add or change a value', 'DWORD (number)'); Rest 100; Snap $Box '33-registry-light'; [void](Press $Box 'Add to the list') }
+[void](Hit $UI.Body 'item:add:Registry'); Rest 1200
+Check 'Remove a whole key shows one box, and says what will happen' ($LabKeyForm -match 'Removes HKCU\\Software\\Bentley and everything inside it' -and $LabKeyForm -notmatch 'Removes only' -and $LabKeyForm -like '* / 1') $LabKeyForm
+Check 'A registry value is added, and the scripts are written' ((Words $UI.Body) -match 'Enabled is 0' -and (Test-Path (Join-Path $LabJobs 'Turn off TLS 1.0 and 1.1\Detect.ps1')) -and (Test-Path (Join-Path $LabJobs 'Turn off TLS 1.0 and 1.1\Undo.ps1'))) (Words $UI.Body)
+Later { param($Box) Fill-In $Box @($LabKey.Replace('TLS 1.0', 'TLS 1.1'), 'Enabled', '0') @('DWORD (number)'); [void](Press $Box 'Add to the list') }
+[void](Hit $UI.Body 'item:add:Registry'); Rest 1200
+Later { param($Box) Fill-In $Box @('Contoso', '', '/S', 'contoso', 'ContosoSvc') @('Close it'); Rest 100; Snap $Box '34-app-light'; [void](Press $Box 'Add to the list') }
+[void](Hit $UI.Body 'item:add:App'); Rest 1200
+Later { param($Box) Fill-In $Box @('C:\swsetup', '30'); Rest 100; Snap $Box '35-file-light'; [void](Press $Box 'Add to the list') }
+[void](Hit $UI.Body 'item:add:File'); Rest 1200
+Later { param($Box) Fill-In $Box @('The spooler runs', "(Get-Service Spooler).Status -eq 'Running'", 'Start-Service Spooler') @('System'); Rest 100; Snap $Box '36-own-light'; [void](Press $Box 'Add to the list') }
+[void](Hit $UI.Body 'item:add:Own'); Rest 1200
+Check 'All four kinds are on the list, and the choices were kept' ($Task.Items.Count -eq 5 -and $Task.Items[2].IfOpen -eq 'Close it' -and $Task.Items[0].Type -eq 'DWORD (number)' -and $Task.Items[4].Side -eq 'System') "$($Task.Items.Count) $($Task.Items[2].IfOpen)"
+Snap $UI.Window '37-build-light'; Tint 'dark'; Snap $UI.Window '37-build-dark'; Tint 'light'
+foreach ($LabSize in @(960, 560), @(1280, 840)) {
+    $UI.Window.Width = $LabSize[0]; $UI.Window.Height = $LabSize[1]; Rest
+    foreach ($LabS in 'Edit', 'Check', 'Test', 'Intune') { Open-Stop $LabS; Rest 300; $LabBadly = @(Cut); Check "Remediation: at $($LabSize -join ' x ') nothing is cut off on $LabS" (-not $LabBadly -and $Stop -eq $LabS) "$Stop $($LabBadly -join ' | ')"; Snap $UI.Window "38-$(if ($LabSize[0] -eq 960) { 'small-' })$LabS-light" }
+}
+Check 'What Studio wrote passes every check in the window' ($Fails -eq 0 -and $UI.SubCheck.Text -match 'passed') $UI.SubCheck.Text
+Open-Stop 'Edit'; Rest
+$LabFix = Join-Path $Task.Folder 'Remediate.ps1'; $LabWas = Test-Path -LiteralPath $LabFix
+[void](Hit $UI.Body 'job:look'); Rest 500
+Check 'Detect only takes the fix away, and says so' ($LabWas -and $Task.DetectOnly -and -not (Test-Path -LiteralPath $LabFix) -and (Words $UI.Body) -match 'Nothing is changed' -and -not (Cut)) (Words $UI.Body)
+Snap $UI.Window '38-detect-only-light'; Tint 'dark'; Snap $UI.Window '38-detect-only-dark'; Tint 'light'
+Open-Stop 'Intune'; Rest 300; Check 'Intune then says to leave the remediation empty' ((Words $UI.Body) -match 'Leave empty'); Open-Stop 'Edit'; Rest 300
+[void](Hit $UI.Body 'job:mend'); Rest 500
+Check 'Detect and remediate brings it back' (-not $Task.DetectOnly -and (Test-Path -LiteralPath $LabFix) -and (Words $UI.Body) -match 'and fixes it')
+Later { param($Box) Fill-In $Box @('HKCU\Software\App', 'x', '1'); [void](Press $Box 'Add to the list') }
+$script:LabSaid = ''
+$LabMore = New-Object Windows.Threading.DispatcherTimer; $LabMore.Interval = [TimeSpan]::FromMilliseconds(1700); $script:LabTurn = 0
+$LabMore.Add_Tick({ $Box = @($Open)[-1]; if ($Box -eq $UI.Window) { $this.Stop(); return }; if ($script:LabTurn++ -eq 0) { $script:LabSaid = Words $Box; [void](Press $Box 'OK') } else { $this.Stop(); $Box.Close() } }); $LabMore.Start()
+[void](Hit $UI.Body 'item:add:Registry'); Rest 300; $LabMore.Stop()
+Check 'Mixing the user and the PC is explained, and the form stays open' ($LabSaid -match 'One script cannot do both' -and $Task.Items.Count -eq 5) $LabSaid
+[void](Hit $UI.Body 'item:drop:4'); Rest 500
+Check 'Take off removes one' ($Task.Items.Count -eq 4 -and (Words $UI.Body) -notmatch 'spooler')
+[void](Hit $UI.Body 'job:swap'); Rest 500
+Check 'It can be made a Platform Script' ($Task.Kind -eq 'Platform' -and (Test-Path (Join-Path $Task.Folder 'Platform-Script.ps1')) -and -not (Test-Path (Join-Path $Task.Folder 'Detect.ps1')) -and (Words $UI.Body) -notmatch 'What should it do')
+Snap $UI.Window '39-platform-light'; Open-Stop 'Intune'; Rest; Snap $UI.Window '39-platform-intune-light'
+Check 'Intune shows the Platform scripts path' ((Words $UI.Body) -match 'Platform scripts')
+Open-Stop 'Edit'; Rest 400; [void](Hit $UI.Body 'job:swap'); Rest 500
+[IO.File]::AppendAllText($Task.Detect, "# mine`r`n"); $script:LabAsked = 0
+Answer 'No'; [void](Hit $UI.Body 'job:look'); Rest 1200
+Check 'It asks before writing over a change made by hand' ($LabAsked -eq 1 -and $LabText -match 'changed by hand' -and [IO.File]::ReadAllText($Task.Detect) -match '# mine')
+$LabAt = $Task.Folder
+$LabBroken = Join-Path $LabJobs 'Copied job'; $null = New-Item $LabBroken -ItemType Directory
+[IO.File]::WriteAllText((Join-Path $LabBroken 'Detect.ps1'), "`$v = (1 -eq 1) ? 'a' : 'b'`r`nWrite-Output `$v`r`nexit 0"); [IO.File]::WriteAllText((Join-Path $LabBroken 'Remediate.ps1'), "Remove-Item 'C:\Java'`r`nexit 0")
+Open-Folder $LabBroken; Rest 500
+Check 'Scripts from anywhere open on their checks, and Build is greyed' ($Stop -eq 'Check' -and $Fails -ge 1 -and -not $UI.StopEdit.IsEnabled -and (Words $UI.Body) -match 'only works in PowerShell 7') (Words $UI.Body)
+Snap $UI.Window '40-theirs-light'
+Open-Folder $LabJobs; Rest 500
+Check 'A folder of jobs shows them all' ($Whole -and $Found.Count -eq 2 -and (Words $UI.Body) -match 'every job') "$($Found.Count)"
+Snap $UI.Window '41-folder-light'
+[void](Hit $UI.Body "pack:$(@(0, 1 | Where-Object { $Found[$_].Folder -eq $LabAt })[0])"); Rest 500
+Check 'Pressing one opens it, with its list' ($Task.Folder -eq $LabAt -and $Task.Items.Count -eq 4 -and $UI.StopEdit.IsEnabled)
+Open-Folder $LabOne; Rest 500
+Check 'Opening a package after that brings the five stops back' (-not $Task -and $UI.StopWrap.IsVisible -and $UI.WordEdit.Text -eq 'Edit script' -and $UI.Rail.Width.Value -eq 8 -and $Pack)
 
 $script:LabStill = $false
 $UI.Window.Add_Closed({ $script:LabStill = $true })

@@ -9,7 +9,7 @@
 .NOTES
     Company:        MERO Corporation
     Author:         MERO Endpoint
-    Version:        1.9
+    Version:        2.0
 #>
 param([string]$Template = (Join-Path (Split-Path $PSScriptRoot) 'Template'))
 
@@ -234,7 +234,7 @@ try {
 finally { foreach ($Name in $Fakes.Keys) { Microsoft.PowerShell.Management\Remove-Item "function:$Name" } }
 
 # ---- Part 2: Studio's own functions ----
-$Need = '$Shared', '$Matching', '$OldCommon', '$OldRemoval', '$UserRemoval', '$Detect', '$DetectGone', '$DetectExact', '$SafeSums', '$SandboxTest', '$Slots', '$Jobs', '$Own', '$Junk', '$NameFormat', '$RunFile', '$Rows', '$Intune', '$MsiTrouble', '$MsiPair', '$MsiLocked', '$UpdateOn', '$UpdateOff'
+$Need = '$Shared', '$Matching', '$OldCommon', '$OldRemoval', '$UserRemoval', '$Detect', '$DetectGone', '$DetectExact', '$SafeSums', '$SandboxTest', '$Slots', '$Jobs', '$Own', '$Junk', '$NameFormat', '$RunFile', '$Rows', '$Intune', '$MsiTrouble', '$MsiPair', '$MsiLocked', '$UpdateOn', '$UpdateOff', '$Style', '$TaskFile', '$ItemKinds', '$TaskPart', '$TaskSandbox', '$IsDetect', '$IsFix'
 $Code = [IO.File]::ReadAllText((Join-Path $Template 'MERO-Deploy-Studio.ps1'))
 $Tree = [Management.Automation.Language.Parser]::ParseInput($Code, [ref]$null, [ref]$null).EndBlock.Statements
 $Load = foreach ($Part in $Tree) {
@@ -696,6 +696,416 @@ Check 'A remediation leaves an uninstaller that users can change' ($Said -match 
 $Many = Join-Path $Temp 'Many'
 foreach ($One in 'A', 'B/Deep') { $null = New-Item (Join-Path $Many $One) -ItemType Directory -Force; [IO.File]::WriteAllText((Join-Path (Join-Path $Many $One) 'MERO-Deploy-X.ps1'), 'x') }
 Check 'Packages are found at any depth' (@(Find-Package $Many).Count -eq 2 -and @(Find-Package (Join-Path $Many 'B')).Count -eq 1)
+
+# ---- Part 3: Scripts and Remediations ----
+$OnWindows = $env:OS -eq 'Windows_NT'
+if (-not $OnWindows) { function Test-Shared { $false } }    # there are no Windows permissions to look at
+$LongScripts = $true    # the longer kind first. The short kind has its own part further down
+$Jobs3 = Join-Path $Temp 'Jobs'
+$null  = New-Item $Jobs3 -ItemType Directory -Force
+if (-not ('FakeKey' -as [type])) { Add-Type -TypeDefinition @'
+using System; using System.Linq; using System.Collections.Generic;
+public class FakeKey {    // a pretend registry, so the scripts can be run anywhere
+  public static Dictionary<string, Dictionary<string, object[]>> All = new Dictionary<string, Dictionary<string, object[]>>(StringComparer.OrdinalIgnoreCase);
+  string At; public FakeKey(string at) { At = at; }
+  public static FakeKey CurrentUser  { get { return new FakeKey("HKCU"); } }
+  public static FakeKey LocalMachine { get { return new FakeKey("HKLM"); } }
+  public string[] GetSubKeyNames() { return All.Keys.Where(k => k.StartsWith(At + "\\", StringComparison.OrdinalIgnoreCase)).Select(k => k.Substring(At.Length + 1).Split('\\')[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(); }
+  public void DeleteSubKeyTree(string p, bool t) { var k = At + "\\" + p; foreach (var x in All.Keys.Where(y => (y + "\\").StartsWith(k + "\\", StringComparison.OrdinalIgnoreCase)).ToArray()) All.Remove(x); }
+  public FakeKey CreateSubKey(string p) { int cut = p.LastIndexOf('\\'); if (cut > 0) CreateSubKey(p.Substring(0, cut)); var k = At + "\\" + p; if (!All.ContainsKey(k)) All[k] = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase); return new FakeKey(k); }
+  public FakeKey OpenSubKey(string p) { var k = At + "\\" + p; return All.ContainsKey(k) ? new FakeKey(k) : null; }
+  public string[] GetValueNames() { return All[At].Keys.ToArray(); }
+  public string GetValueKind(string n) { return (string)All[At][n][1]; }
+  public object GetValue(string n) { return All[At][n][0]; }
+  public object GetValue(string n, object d, string o) { return All[At].ContainsKey(n) ? All[At][n][0] : d; }
+  public void SetValue(string n, object v) { All[At][n] = new object[] { v, "String" }; }
+  public void SetValue(string n, object v, string t) { All[At][n] = new object[] { v, t }; }
+  public void DeleteValue(string n) { All[At].Remove(n); }
+  public void DeleteValue(string n, bool t) { All[At].Remove(n); }
+  public void Close() { }
+}
+'@ }
+function Reset-Fake { [FakeKey]::All.Clear() }
+function Get-Fake($Key, $Name) { $K = [FakeKey]::All[$Key]; if ($K -and $K.ContainsKey($Name)) { "$($K[$Name][1]):$($K[$Name][0] -join ',')" } else { 'none' } }
+function Invoke-Job3($File, [string]$Change) {    # runs a script against the pretend registry
+    $Text = [IO.File]::ReadAllText((Join-Path $Task.Folder $File)).Replace('[Microsoft.Win32.Registry]', '[FakeKey]')
+    if ($File -eq 'Remediate.ps1' -and -not $Change) { $Text = $Text.Replace('$ReportOnly = $false', '$ReportOnly = $true') }
+    $Run  = Join-Path $Temp 'Job.ps1'
+    [IO.File]::WriteAllText($Run, $Text, (New-Object Text.UTF8Encoding $true))
+    $Old = $env:windir, $env:LOCALAPPDATA, $env:ProgramFiles
+    $env:windir = $env:LOCALAPPDATA = $env:ProgramFiles = $Temp
+    try { $Said = & $Run 6>&1; "$Said|$LASTEXITCODE" } finally { $env:windir, $env:LOCALAPPDATA, $env:ProgramFiles = $Old }
+}
+function Test-Refused($Item, $Like) { try { [void](Get-ItemCode $Item); $script:Said3 = 'allowed'; $false } catch { $script:Said3 = "$_"; "$_" -match $Like } }
+function New-RegItem($Key, $Name, $Data, $Type = 'Number (DWORD)', $Want = 'Set to this') { @{ Is = 'Registry'; Key = $Key; Name = $Name; Data = "$Data"; Type = $Type; Want = $Want } }
+$Tls = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Client'
+$Rc4 = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Ciphers\RC4 128/128'
+
+New-Task 'Turn off TLS 1.0' 'Pair' $Jobs3 'Kevin'
+Check 'A new job has its own folder and no scripts yet' ((Split-Path $Task.Folder -Leaf) -eq 'Turn off TLS 1.0' -and @(Get-ChildItem -LiteralPath $Task.Folder).Name -join ',' -eq 'Studio job.json')
+Check 'A job with nothing on the list is something to fix' ((& { Test-Task; $Fails }) -eq 1)
+Set-TaskItem -1 (New-RegItem 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Client' 'Enabled' 0)
+Set-TaskItem -1 (New-RegItem $Rc4 'Enabled' '0xffffffff')
+Set-TaskItem -1 (New-RegItem 'HKLM:\SOFTWARE\Policies\App' 'Home' '%SystemRoot%\it''s $here' 'Text with %variables%')
+Set-TaskItem -1 (New-RegItem 'HKLM\SOFTWARE\Old\App' 'Leftover' '' 'Text' 'Gone')
+Set-TaskItem '-1' (New-RegItem 'HKLM\SOFTWARE\Old\App' 'Other' '' 'Text' 'Gone'); Set-TaskItem '4' $null    # Windows PowerShell hands -1 over as text
+Check 'It writes both scripts, the undo and the steps' ((@(Get-ChildItem -LiteralPath $Task.Folder).Name | Sort-Object) -join ',' -eq 'Detect.ps1,How to use in Intune.txt,Remediate.ps1,Studio job.json,Undo.ps1') ((Get-ChildItem -LiteralPath $Task.Folder).Name -join ',')
+Reset-Fake
+foreach ($One in @($Tls, 'Enabled', 1, 'DWord'), @('HKLM\SOFTWARE\Policies\App', 'Home', 'C:\x', 'String'), @('HKLM\SOFTWARE\Old\App', 'Leftover', [byte[]](1, 2), 'Binary')) { $K = [FakeKey]::LocalMachine.CreateSubKey($One[0].Substring(5)); $K.SetValue($One[1], $One[2], $One[3]) }
+$Was3 = "$(Get-Fake $Tls 'Enabled') $(Get-Fake $Rc4 'Enabled') $(Get-Fake 'HKLM\SOFTWARE\Policies\App' 'Home') $(Get-Fake 'HKLM\SOFTWARE\Old\App' 'Leftover')"
+$Said = Invoke-Job3 'Detect.ps1'
+Check 'Detection finds every value that is wrong, and returns 1' ($Said -like 'Not compliant:*TLS 1.0*RC4 128/128*Home*Leftover*|1') $Said
+$Said = Invoke-Job3 'Remediate.ps1'
+Check 'Report only says what it would do and changes nothing' ($Said -like 'REPORT ONLY*Would fix: *|0' -and (Get-Fake $Tls 'Enabled') -eq 'DWord:1') $Said
+$Said = Invoke-Job3 'Remediate.ps1' 'yes'
+Check 'The fix changes them, and returns 0' ($Said -like 'Fixed.*|0' -and (Get-Fake $Tls 'Enabled') -eq 'DWord:0' -and (Get-Fake $Rc4 'Enabled') -eq 'DWord:-1' -and (Get-Fake 'HKLM\SOFTWARE\Policies\App' 'Home') -eq 'ExpandString:%SystemRoot%\it''s $here' -and (Get-Fake 'HKLM\SOFTWARE\Old\App' 'Leftover') -eq 'none') $Said
+Check 'Detection then says all is well, and returns 0' ((Invoke-Job3 'Detect.ps1') -eq 'Compliant|0')
+Check 'The fix can run twice' ((Invoke-Job3 'Remediate.ps1' 'yes') -eq 'Compliant|0')
+[FakeKey]::LocalMachine.CreateSubKey($Tls.Substring(5)).SetValue('Enabled', 7, 'DWord')    # someone changes it again
+$null = Invoke-Job3 'Remediate.ps1' 'yes'
+$Said = Invoke-Job3 'Undo.ps1'
+Check 'Undo puts back what was there at the very start, with the right kind of value' ("$(Get-Fake $Tls 'Enabled') $(Get-Fake $Rc4 'Enabled') $(Get-Fake 'HKLM\SOFTWARE\Policies\App' 'Home') $(Get-Fake 'HKLM\SOFTWARE\Old\App' 'Leftover')" -eq $Was3 -and $Said -like 'Put back 4*|0') "$Said / $(Get-Fake $Tls 'Enabled') $(Get-Fake 'HKLM\SOFTWARE\Old\App' 'Leftover') / $Was3"
+Check 'A second undo does nothing' ((Invoke-Job3 'Undo.ps1') -eq 'Put back 0 registry items|0')
+$Log3 = @(Get-ChildItem $(if ($OnWindows) { $Temp } else { [IO.Path]::GetTempPath() }) -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*Turn-off-TLS*.log' })
+Check 'The fix writes a log' ($Log3.Count -ge 1)
+Test-Task
+Check 'What Studio wrote passes its own checks' ($Fails -eq 0 -and -not @($Rows | Where-Object { $_.State -eq 'WARN' -and $_.Text -notlike '*other people*' })) (($Rows | Where-Object { $_.State -in 'FAIL', 'WARN' } | ForEach-Object { $_.Text }) -join ' | ')
+Check 'The name of the developer is in the header' ([IO.File]::ReadAllText($Task.Detect) -match '(?m)^ +Developer: +Kevin')
+Check 'Intune is told System and 64-bit' (($Intune | Where-Object { $_.Name -like 'Run using*' }).Value -eq 'No' -and ($Intune | Where-Object { $_.Name -like '*64-bit*' }).Value -eq 'Yes')
+foreach ($One in Get-ChildItem -LiteralPath $Task.Folder -Filter *.ps1) { $B = [IO.File]::ReadAllBytes($One.FullName); Check "$($One.Name) has no mark in front and Windows line ends" ($B[0] -eq 0x3C -and [IO.File]::ReadAllText($One.FullName) -notmatch '(?<!\r)\n' -and [IO.File]::ReadAllText($One.FullName) -notmatch '@@[A-Z]+@@') }
+
+# Opened again, changed, swapped
+$At3 = $Task.Folder; $Id3 = $Task.Id
+Read-Task @(Find-Task $At3)[0]
+Check 'The list is the same when it is opened again' ($Task.Made -and $Task.Items.Count -eq 4 -and $Task.Id -eq $Id3 -and -not $Task.DetectOnly -and -not @(Get-TaskEdit))
+[IO.File]::AppendAllText($Task.Detect, "# mine`r`n")
+Test-Task
+Check 'A script changed by hand is noticed' (@(Get-TaskEdit) -eq 'Detect.ps1' -and @($Rows | Where-Object { $_.Text -like 'Changed by hand*Detect.ps1*' }).Count -eq 1)
+[IO.File]::WriteAllText($Task.Remediate, [IO.File]::ReadAllText($Task.Remediate).Replace("Name = 'Leftover'", "Name = 'Other'"))
+Test-Task
+Check 'Two lists that differ are something to fix' ($Fails -and @($Rows | Where-Object { $_.Text -like 'The list in Detect.ps1 is not the same*' }).Count -eq 1)
+Save-Task; Test-Task
+Check 'Writing them again puts that right' (-not $Fails)
+$Task.Kind = 'Platform'; Save-Task; Set-TaskScript
+Check 'Swapping to a Platform Script writes one script and takes the pair away' ((Test-Path -LiteralPath $Task.Platform) -and -not (Test-Path -LiteralPath (Join-Path $At3 'Detect.ps1')) -and -not (Test-Path -LiteralPath (Join-Path $At3 'Remediate.ps1')))
+Reset-Fake
+$Said = Invoke-Job3 'Platform-Script.ps1'
+Check 'A Platform Script fixes it straight away' ($Said -like 'Fixed.*|0' -and (Get-Fake $Tls 'Enabled') -eq 'DWord:0') $Said
+Check 'And can run twice' ((Invoke-Job3 'Platform-Script.ps1') -eq 'Compliant|0')
+Test-Task
+Check 'It passes its own checks' ($Fails -eq 0) (($Rows | Where-Object { $_.State -eq 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')
+$Num3 = $Task.Items.Count
+$Threw = try { Set-TaskItem -1 (New-RegItem 'HKCU\Software\App' 'x' 1); '' } catch { "$_" }
+Check 'Things for the user and for the PC cannot be mixed, and the list stays as it was' ($Threw -like 'One script cannot do both*' -and $Task.Items.Count -eq $Num3)
+while ($Task.Items.Count) { Set-TaskItem 0 $null }
+Check 'With the list empty again, the scripts are gone' ((Get-ChildItem -LiteralPath $At3).Name -eq 'Studio job.json')
+$Threw = try { New-Task 'Turn off TLS 1.0' 'Pair' $Jobs3 ''; '' } catch { "$_" }
+Check 'It never writes over a folder that is there' ($Threw -like 'There is already a folder*')
+
+# What it refuses
+foreach ($One in 'C:\', 'C:\Windows', 'C:\Windows\System32\x', 'C:\Program Files', 'C:\Program Files (x86)', 'C:\ProgramData', 'C:\ProgramData\Microsoft\x', 'C:\Users', 'C:\Users\Bob\Documents', 'C:\Program Files\WindowsApps\x', 'C:\App\..\Windows', 'C:\PROGRA~1\x', 'C:\App\*', '\\server\share\x', 'C:/Windows/Temp/../System32', 'relative\path', 'C:\$Recycle.Bin', 'C:\Windows.', '%USERPROFILE%', '%USERPROFILE%\Documents', '%APPDATA%\Microsoft\Outlook', '%LOCALAPPDATA%', '%LOCALAPPDATA%\..\..') { Check "Will not delete $One" (Test-Refused @{ Is = 'File'; Path = $One; Days = '' } '.') $Said3 }
+foreach ($One in 'C:\swsetup', 'C:\ProgramData\App', 'C:\Program Files\Vendor\App', 'D:\Old', 'C:\Users\Public\Desktop\App.lnk', '%LOCALAPPDATA%\App', '%APPDATA%\Vendor\App', '$env:LOCALAPPDATA\App') { Check "Can delete $One" (-not (Test-Refused @{ Is = 'File'; Path = $One; Days = '' } '.')) $Said3 }
+Check 'Days must be a whole number' (Test-Refused @{ Is = 'File'; Path = 'C:\swsetup'; Days = '-3' } 'number of days')
+Check 'A number that is not one is refused' (Test-Refused (New-RegItem $Tls 'Enabled' 'abc') 'not a number')
+Check 'A number too big for a DWORD is refused' (Test-Refused (New-RegItem $Tls 'Enabled' '4294967296') 'not a number')
+Check 'A QWORD can be that big' ((Get-ItemCode (New-RegItem $Tls 'x' '4294967296' 'Big number (QWORD)')) -match "\[long\]'4294967296'")
+Check 'A whole root key is refused' (Test-Refused (New-RegItem 'HKLM\SOFTWARE' 'x' 1) 'not a full')
+Check 'The key with the accounts is refused' (Test-Refused (New-RegItem 'HKLM\SAM\SAM\Domains' 'x' 1) 'accounts')
+Check 'A short app name is refused' (Test-Refused @{ Is = 'App'; AppName = 'VL' } 'at least 3')
+Check 'A key in a switch is refused' (Test-Refused @{ Is = 'App'; AppName = 'Contoso'; UninstallArgs = '/S PASSWORD=hunter2x' } 'password')
+Check 'exit in your own lines is refused' (Test-Refused @{ Is = 'Own'; About = 'x'; Test = 'exit 1'; Fix = '1' } 'exit')
+Check 'A mistake in your own lines is refused' (Test-Refused @{ Is = 'Own'; About = 'x'; Test = '$true }; throw "ran"; {'; Fix = '1' } '.')
+$Odd3 = "a');throw 'ran';#$([char]0x2019)"
+$Code3 = Get-ItemCode (New-RegItem "HKLM\SOFTWARE\$Odd3" $Odd3 $Odd3 'Text')
+Check 'What is typed can never run as code' ($(try { $Got3 = & ([scriptblock]::Create($Code3)); $Got3.Name -ceq $Odd3 -and $Got3.Data -ceq $Odd3 } catch { $false })) $Code3
+
+# Apps
+New-Task 'No Contoso' 'Pair' $Jobs3 ''
+Set-TaskItem -1 @{ Is = 'App'; AppName = 'Contoso'; Branch = ''; UninstallArgs = '/S'; CloseApps = 'contoso.exe, helper'; IfOpen = 'Wait for the next run'; Services = 'ContosoSvc'; Who = 'Everyone on the PC' }
+$global:Pc3 = @{ Apps = @(); Ran = @(); Open = $false; Stopped = '' }
+function Set-Apps3($List) { $global:Pc3.Apps = @($List); $global:Pc3.Ran = @(); $global:Pc3.Open = $false; $global:Pc3.Stopped = '' }
+function New-App3($Name, $Version, $Exe) { $Id = "{$([guid]::NewGuid().ToString().ToUpper())}"; [pscustomobject]@{ DisplayName = $Name; DisplayVersion = $Version; WindowsInstaller = [int](-not $Exe); PSChildName = $Id; UninstallString = $(if ($Exe) { "`"$Exe`"" } else { "MsiExec.exe /X$Id" }); QuietUninstallString = ''; PSPath = "app3:$Id" } }
+function Invoke-App3($File, $Change, $Rights = @('S-1-5-32-545', 0x1200A9, 'None')) {
+    function Get-ItemProperty { $global:Pc3.Apps }
+    function Test-Path($Path, $LiteralPath) { "$LiteralPath" -in @($global:Pc3.Apps | ForEach-Object { $_.PSPath }) }
+    function Get-Process { if ($global:Pc3.Open) { [pscustomobject]@{ Name = 'contoso' } } }
+    function Stop-Process { $global:Pc3.Open = $false }
+    function Stop-Service($Name) { $global:Pc3.Stopped = "$Name" }
+    function Start-Sleep { }
+    function Get-Item { [pscustomobject]@{ Attributes = 'Normal' } }
+    function Get-Acl { New-Rights $Rights }
+    function Start-Process($FilePath, $ArgumentList) {
+        $global:Pc3.Ran += "$FilePath $ArgumentList"
+        if (-not $global:Pc3.Stuck) { $global:Pc3.Apps = @($global:Pc3.Apps | Where-Object { "$FilePath $ArgumentList" -notlike "*$($_.PSChildName)*" -and ($FilePath -eq 'msiexec.exe' -or "$($_.UninstallString)" -notlike "*$FilePath*") }) }
+        [pscustomobject]@{ Handle = 1; ExitCode = 0 } | Add-Member ScriptMethod WaitForExit { $true } -PassThru
+    }
+    Invoke-Job3 $File $Change
+}
+Set-Apps3 @((New-App3 'Contoso' '1.0'), (New-App3 'Contoso 2.0 (x64)' '2.0'), (New-App3 'Contoso Reader' '9.0'))
+Check 'Detection finds every version of the app' ((Invoke-App3 'Detect.ps1') -like 'Not compliant: Contoso is still installed*|1')
+$Said = Invoke-App3 'Remediate.ps1'
+Check 'Report only removes nothing' ($Said -like 'REPORT ONLY*Would run: msiexec.exe /x*|0' -and -not $Pc3.Ran -and -not $Pc3.Stopped) $Said
+$Said = Invoke-App3 'Remediate.ps1' 'yes'
+Check 'The fix removes both, stops the service, and leaves the other app' ($Said -like 'Fixed.*|0' -and $Pc3.Ran.Count -eq 2 -and $Pc3.Stopped -eq 'ContosoSvc' -and @($Pc3.Apps).DisplayName -eq 'Contoso Reader') $Said
+Check 'Detection then returns 0' ((Invoke-App3 'Detect.ps1') -like '*|0')
+Set-Apps3 @(New-App3 'Contoso' '1.0'); $Pc3.Open = $true
+$Said = Invoke-App3 'Remediate.ps1' 'yes'
+Check 'If it is open it waits for the next run, and says so' ($Said -like 'Still not compliant*open, so it will try again next time*|1' -and -not $Pc3.Ran -and $Pc3.Open) $Said
+Set-Apps3 @(New-App3 'Contoso' '1.0'); $Pc3.Stuck = $true
+Check 'If the uninstall does not work, it returns 1' ((Invoke-App3 'Remediate.ps1' 'yes') -like 'Still not compliant*exit code 0*|1')
+$Pc3.Stuck = $false
+Set-Apps3 @(New-App3 'Contoso' '1.0' 'C:\Vendor\unins.exe')
+$Said = Invoke-App3 'Remediate.ps1' 'yes' @('S-1-1-0', 0x1F01FF, 'None')
+Check 'It never runs an uninstaller that ordinary users can change' ($Said -like '*ordinary users may be able to change*|1' -and -not $Pc3.Ran) $Said
+Set-Apps3 @(New-App3 'Contoso' '1.0' 'C:\Vendor\unins.exe')
+$Said = Invoke-App3 'Remediate.ps1' 'yes'
+Check 'An .exe uninstaller gets the silent switch' ("$($Pc3.Ran)" -eq 'C:\Vendor\unins.exe /S') "$($Pc3.Ran) / $Said"
+$Item3 = $Task.Items[0].Clone(); $Item3.IfOpen = 'Close it'; Set-TaskItem 0 $Item3
+Set-Apps3 @(New-App3 'Contoso' '1.0'); $Pc3.Open = $true
+$Said = Invoke-App3 'Remediate.ps1' 'yes'
+Check 'Or it closes the app, if you said so' ($Said -like 'Fixed.*|0' -and -not $Pc3.Open) $Said
+Check 'With no registry values there is no undo script' (-not (Test-Path -LiteralPath (Join-Path $Task.Folder 'Undo.ps1')))
+Test-Task; Check 'The app scripts pass their own checks' ($Fails -eq 0 -and -not @($Rows | Where-Object { $_.State -eq 'WARN' -and $_.Text -notlike '*other people*' })) (($Rows | Where-Object { $_.State -in 'FAIL', 'WARN' } | ForEach-Object { $_.Text }) -join ' | ')
+
+# Files, as the signed-in user, for real in the Temp folder
+New-Task 'Tidy files' 'Pair' $Jobs3 ''
+Set-TaskItem -1 @{ Is = 'File'; Path = '%LOCALAPPDATA%\MeroTest'; Days = '30' }
+$Home3 = Join-Path $Temp 'Home'; $Dir3 = Join-Path $Home3 'AppData\Local\MeroTest'.Replace('\', [IO.Path]::DirectorySeparatorChar)
+function Invoke-File3($File, $Change) {
+    $Was = $env:USERPROFILE; $env:USERPROFILE = $Home3
+    $Text = [IO.File]::ReadAllText((Join-Path $Task.Folder $File)); if (-not $OnWindows) { [IO.File]::WriteAllText((Join-Path $Task.Folder $File), $Text.Replace('"$env:USERPROFILE\$($One.Path)"', '"$env:USERPROFILE\$($One.Path)".Replace("\", "/")')) }
+    try { Invoke-Job3 $File $Change } finally { $env:USERPROFILE = $Was; [IO.File]::WriteAllText((Join-Path $Task.Folder $File), $Text) }
+}
+Check 'If the folder is not there, there is nothing to do' ((Invoke-File3 'Detect.ps1') -like '*|0')
+$null = New-Item (Join-Path $Dir3 'Deep') -ItemType Directory -Force
+foreach ($One in 'old.txt', 'new.txt', 'Deep/old2.txt') { [IO.File]::WriteAllText((Join-Path $Dir3 $One), 'x') }
+Check 'New files are left alone' ((Invoke-File3 'Detect.ps1') -like '*|0')
+foreach ($One in 'old.txt', 'Deep/old2.txt') { $F = Join-Path $Dir3 $One; [IO.File]::SetLastWriteTime($F, (Get-Date).AddDays(-90)); if ($OnWindows) { [IO.File]::SetCreationTime($F, (Get-Date).AddDays(-90)) } }
+$Said = Invoke-File3 'Detect.ps1'; Check 'Old files are found' ($Said -like 'Not compliant*|1') $Said
+$Said = Invoke-File3 'Remediate.ps1'; Check 'Report only counts them' ($Said -like '*Would delete 2 files*|0' -and (Test-Path (Join-Path $Dir3 'old.txt'))) $Said
+$Said = Invoke-File3 'Remediate.ps1' 'yes'
+Check 'Only the old files go, at any depth' ($Said -like 'Fixed.*|0' -and -not (Test-Path (Join-Path $Dir3 'old.txt')) -and -not (Test-Path (Join-Path $Dir3 'Deep/old2.txt')) -and (Test-Path (Join-Path $Dir3 'new.txt')) -and (Test-Path (Join-Path $Dir3 'Deep'))) $Said
+$Item3 = $Task.Items[0].Clone(); $Item3.Days = ''; Set-TaskItem 0 $Item3
+$Said = Invoke-File3 'Remediate.ps1' 'yes'
+Check 'With no days, the whole folder goes' ($Said -like 'Fixed.*|0' -and -not (Test-Path $Dir3)) $Said
+Test-Task; Check 'As the user, Intune is told to use their credentials' (($Intune | Where-Object { $_.Name -like 'Run using*' }).Value -eq 'Yes' -and $Fails -eq 0) (($Rows | Where-Object { $_.State -eq 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')
+
+# The same as System: the safe way to delete goes in
+New-Task 'Remove swsetup' 'Pair' $Jobs3 ''
+Set-TaskItem -1 @{ Is = 'File'; Path = 'C:\swsetup'; Days = '' }; Set-TaskItem -1 @{ Is = 'File'; Path = 'C:\ProgramData\App\Logs'; Days = '14' }
+$Text = [IO.File]::ReadAllText($Task.Remediate)
+Check 'As System, folders are deleted the safe way' ($Text -match 'function Remove-Folder' -and $Text -match 'function Test-Open' -and $Text -match 'function Clear-OldFile' -and $Text -match '\$Private = ')
+Check 'Detection holds nothing that deletes' ([IO.File]::ReadAllText($Task.Detect) -notmatch '::Delete|Remove-')
+
+# Your own lines
+New-Task 'My own' 'Pair' $Jobs3 ''
+$global:Own3 = 'bad'
+Set-TaskItem -1 @{ Is = 'Own'; About = 'Mine is good'; Test = "`$x = 1`r`n`$global:Own3 -eq 'good'"; Fix = "`$global:Own3 = 'good'"; Side = 'System' }
+Check 'Your own lines find it' ((Invoke-Job3 'Detect.ps1') -eq 'Not compliant: this is not true yet: Mine is good|1')
+Check 'Your own lines are not run in report only' ((Invoke-Job3 'Remediate.ps1') -like 'REPORT ONLY*' -and $Own3 -eq 'bad')
+Check 'Your own lines fix it' ((Invoke-Job3 'Remediate.ps1' 'yes') -like 'Fixed.*|0' -and $Own3 -eq 'good')
+$Item3 = $Task.Items[0].Clone(); $Item3.Fix = "throw 'broken'"; Set-TaskItem 0 $Item3; $global:Own3 = 'bad'
+Check 'If they break, it says so and returns 1' ((Invoke-Job3 'Remediate.ps1' 'yes') -like 'Still not compliant*broken*|1')
+$Item3.Test = "throw 'cannot look'"; Set-TaskItem 0 $Item3
+$Said = Invoke-Job3 'Remediate.ps1' 'yes'
+Check 'What cannot be checked is never touched' ($Said -like '*could not be checked: cannot look*Left alone*|1' -or $Said -like '*Left alone*cannot look*|1') $Said
+
+# The Sandbox test it makes
+Read-Task @(Find-Task (Join-Path $Jobs3 'No Contoso'))[0]
+$Wsb = New-TaskTest '' '' $false; $Lab3 = Split-Path $Wsb
+$Text = [IO.File]::ReadAllText((Join-Path $Lab3 'Test.ps1'))
+Check 'The Sandbox test sets up a pretend app, and really fixes it' ($Text -match 'MERO-Test-1' -and $Text -match "Run 'Remediate.ps1'" -and [IO.File]::ReadAllText((Join-Path $Lab3 'Scripts/Remediate.ps1')) -match '\$ReportOnly = \$false')
+New-Task 'Undo test' 'Pair' $Jobs3 ''; Set-TaskItem -1 (New-RegItem $Rc4 'Enabled' 0); Set-TaskItem -1 (New-RegItem 'HKLM\SOFTWARE\App' 'Mode' 'on' 'Text'); Set-TaskItem -1 (New-RegItem 'HKLM\SOFTWARE\App' 'Gone' '' 'Text' 'Gone')
+$Text = [IO.File]::ReadAllText((Join-Path (Split-Path (New-TaskTest '' '' $false)) 'Test.ps1'))
+Check 'It tests the undo too' ($Text -match "Run 'Undo.ps1'" -and ([regex]::Matches($Text, 'Registry\]::GetValue')).Count -eq 3) $Text
+$Task.Kind = 'Platform'; Save-Task; Set-TaskScript
+Check 'A Platform Script is run twice' (([regex]::Matches([IO.File]::ReadAllText((Join-Path (Split-Path (New-TaskTest '' '' $false)) 'Test.ps1')), "Run 'Platform-Script.ps1'")).Count -eq 2)
+
+# Scripts made anywhere else
+$Theirs = Join-Path $Temp 'Theirs'
+function Test-Theirs($Name, $Files) {    # checks a folder of scripts, and returns everything it said
+    $Dir = Join-Path $Theirs $Name; $null = New-Item $Dir -ItemType Directory -Force
+    foreach ($One in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $Dir $One), $Files[$One]) }
+    $All = @(Find-Task $Dir -Here); if (-not $All) { return 'nothing found' }
+    Read-Task $All[0]; Test-Task
+    ($Rows | Where-Object { $_.Text -notlike '*other people*' } | ForEach-Object { "$($_.State) $($_.Text)" }) -join ' | '
+}
+$GoodD = "`$App = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { `$_.DisplayName -like 'VLC media player*' }`r`nif (`$App) { Write-Output 'Found'; exit 1 }`r`nWrite-Output 'Fine'`r`nexit 0"
+$GoodR = "`$App = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { `$_.DisplayName -like 'VLC media player*' }`r`ntry { Start-Process 'C:\Program Files\VideoLAN\VLC\uninstall.exe' '/S' -Wait; exit 0 } catch { Write-Output `$_; exit 1 }"
+$Said = Test-Theirs 'Good' @{ 'Detect.ps1' = $GoodD; 'Remediate.ps1' = $GoodR }
+Check 'A sound pair passes' ($Said -cnotmatch 'FAIL|WARN' -and $Said -match 'Both scripts look for the same things') $Said
+$Said = Test-Theirs 'Seven' @{ 'Detect.ps1' = "`$a = 1`r`n`$b = (`$a -eq 1) ? 'x' : 'y'`r`nexit 1"; 'Remediate.ps1' = $GoodR }
+Check 'Code for PowerShell 7 is found' ($Said -match 'FAIL Detect.ps1 uses code that only works in PowerShell 7 \(line 2') $Said
+$Said = Test-Theirs 'Seven2' @{ 'Detect.ps1' = $GoodD; 'Remediate.ps1' = "Get-Item x && Get-Item y`r`nexit 1" }
+Check 'So is && ' ($Said -match 'FAIL Remediate.ps1 uses code that only works in PowerShell 7') $Said
+$Said = Test-Theirs 'Never' @{ 'Detect.ps1' = "if (Test-Path 'C:\Java') { Write-Output 'Found Java' } else { Write-Output 'No Java' }`r`nexit 0"; 'Remediate.ps1' = "Remove-Item 'C:\Java' -Recurse`r`nexit 1" }
+Check 'A detection that never returns 1 is found' ($Said -match 'FAIL Detect.ps1 never returns 1') $Said
+$Said = Test-Theirs 'Mixed' @{ 'Detect.ps1' = $GoodD.Replace('VLC media player', '7-Zip'); 'Remediate.ps1' = "Get-Package 'Chipset Device*' | Uninstall-Package`r`nif (`$?) { exit 0 }`r`nexit 1".Replace("'Chipset Device*'", "-Name 'Chipset Device Software'") }
+Check 'Two scripts about different things are found' ($Said -match 'WARN The two scripts do not seem to be about the same thing') $Said
+$Said = Test-Theirs 'Asks' @{ 'Detect.ps1' = $GoodD; 'Remediate.ps1' = "Read-Host 'VLC'`r`nRestart-Computer`r`n`$Password = 'hunter2hunter'`r`nexit 1" }
+Check 'Waiting, restarting and a password are found' ($Said -match 'waits for someone' -and $Said -match 'FAIL Remediate.ps1 restarts' -and $Said -match 'password or key') $Said
+$Said = Test-Theirs 'Always' @{ 'Detect.ps1' = "Write-Output 'x'`r`nexit 1"; 'Remediate.ps1' = $GoodR }
+Check 'A detection that always returns 1 is found' ($Said -match 'WARN Detect.ps1 always returns 1') $Said
+$Said = Test-Theirs 'Var' @{ 'Detect.ps1' = "`$Code = 0`r`nif (Test-Path 'C:\VLC') { `$Code = 1 }`r`nexit `$Code"; 'Remediate.ps1' = $GoodR }
+Check 'An exit code in a variable is accepted' ($Said -notmatch 'never returns 1') $Said
+$Said = Test-Theirs 'Half' @{ 'Detect-Foo.ps1' = $GoodD }
+Check 'Half a pair says what is missing' ($Said -match 'FAIL There is no remediation script') $Said
+$Said = Test-Theirs 'Odd names' @{ 'App_Detection.ps1' = $GoodD; 'Fix it.ps1' = $GoodR }
+Check 'One of each is a pair, whatever they are called' ($Said -cnotmatch 'FAIL') $Said
+$Said = Test-Theirs 'User' @{ 'Detect.ps1' = "if (Test-Path 'HKCU:\Software\Spotify') { Write-Output 'x'; exit 1 }"; 'Remediate.ps1' = "Remove-Item 'HKCU:\Software\Spotify' -Recurse`r`nif (Test-Path 'HKCU:\Software\Spotify') { exit 1 }" }
+Check 'HKCU means the logged-on credentials' (($Intune | Where-Object { $_.Name -like 'Run using*' }).Value -eq 'Yes' -and $Said -match 'signed-in user') $Said
+$Said = Test-Theirs 'Single' @{ 'Set-Thing.ps1' = "New-ItemProperty 'HKLM:\SOFTWARE\X' 'Y' -Value 1" }
+Check 'One script on its own is checked as a Platform Script' ($Task.Kind -eq 'Platform' -and $Said -match 'never says it failed' -and $Said -match 'safe to run twice') $Said
+$Said = Test-Theirs 'Broken' @{ 'Detect.ps1' = "if (`$x) {`r`nexit 1"; 'Remediate.ps1' = $GoodR }
+Check 'A mistake gives the line' ($Said -match 'FAIL Detect.ps1 has a mistake on line') $Said
+$Two3 = Join-Path $Theirs 'Two in one'; $null = New-Item $Two3 -ItemType Directory
+foreach ($One in 'A', 'B') { [IO.File]::WriteAllText((Join-Path $Two3 "Detect-$One.ps1"), $GoodD); [IO.File]::WriteAllText((Join-Path $Two3 "Remediate-$One.ps1"), $GoodR) }
+Check 'Two pairs in one folder are kept apart' ((@(Find-Task $Two3 | ForEach-Object { "$(Split-Path $_.Detect -Leaf)+$(Split-Path $_.Remediate -Leaf)" }) -join ' ') -eq 'Detect-A.ps1+Remediate-A.ps1 Detect-B.ps1+Remediate-B.ps1')
+$script:WholeTask = $true; Test-AllTask $Theirs
+Check 'A whole folder of scripts is checked at once' ($Found.Count -ge 12 -and @($Found | Where-Object { $_.Name -eq 'Never' })[0].Fails -ge 1 -and @($Found | Where-Object { $_.Name -eq 'Good' })[0].Fails -eq 0 -and $Verdict -match 'ready to use' -and $Html -match 'every job') "$Verdict $(($Found | ForEach-Object { "$($_.Name):$($_.Fails)" }) -join ' ')"
+$script:WholeTask = $false; $script:Task = $null
+
+# For real, on Windows: a value under HKCU that only this test uses, with Windows PowerShell 5.1 the way Intune runs it
+if ($OnWindows) {
+    $Real3 = "Software\MERO-Test-$PID"
+    New-Task 'Real registry' 'Pair' $Jobs3 ''
+    Set-TaskItem -1 (New-RegItem "HKCU\$Real3\a/b" 'Number' '0x80000000'); Set-TaskItem -1 (New-RegItem "HKCU\$Real3\a/b" 'Words' "it's %here%" 'Text with %variables%'); Set-TaskItem -1 (New-RegItem "HKCU\$Real3" 'Extra' '' 'Text' 'Gone'); Set-TaskItem -1 (New-RegItem "HKCU\$Real3" '(default)' 'x' 'Text')
+    try {
+        $K = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($Real3); $K.SetValue('Extra', [string[]]('a', 'b'), 'MultiString'); $K.Close()
+        $Go3 = { param($File) $Said = & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Task.Folder $File) 2>&1; "$Said|$LASTEXITCODE" }
+        $Said = & $Go3 'Detect.ps1';    Check 'Real: detection returns 1' ($Said -like 'Not compliant*|1') $Said
+        $Said = & $Go3 'Remediate.ps1'; Check 'Real: the fix works' ($Said -like 'Fixed.*|0') $Said
+        $Said = & $Go3 'Detect.ps1';    Check 'Real: detection then returns 0' ($Said -like '*|0') $Said
+        $Said = & $Go3 'Undo.ps1'
+        $K = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Real3); $Back3 = "$($K.GetValueKind('Extra')) $($K.GetValue('Extra') -join ',') $($K.GetValueNames() -join ',')"; $K.Close()
+        Check 'Real: undo puts it all back' ($Said -like 'Put back 4*|0' -and $Back3 -eq 'MultiString a,b Extra') "$Said / $Back3"
+        $Said = & $Go3 'Detect.ps1';    Check 'Real: and detection finds it again' ($Said -like '*|1') $Said
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($Real3, $false)
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree("SOFTWARE\MERO-Deploy\Undo\$($Task.Id)", $false)
+        Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "MERO\Logs\$($Task.Id).log") -Force -ErrorAction SilentlyContinue
+        $script:Task = $null
+    }
+}
+
+# A whole registry key, and paths pasted from Registry Editor
+New-Task 'Remove Bentley' 'Pair' $Jobs3 ''
+$Ben3 = 'HKCU\Software\Bentley'
+Set-TaskItem -1 (New-RegItem 'Computer\HKEY_CURRENT_USER\Software\Bentley' '' '' 'String' 'Remove a whole key')
+Check 'A path pasted from Registry Editor works, and runs as the signed-in user' ($Task.Side -eq 'User' -and (Get-ItemKey $Task.Items[0]) -eq $Ben3) (Get-ItemKey $Task.Items[0])
+foreach ($Way in 'HKEY_CURRENT_USER\Software\Bentley\', 'HKCU:\Software\Bentley', '[HKEY_CURRENT_USER\Software\Bentley]', 'Registry::HKCU\Software\Bentley', ' "Computer\HKCU\Software\Bentley" ') { Check "The key can be written as $Way" ((Get-ItemKey @{ Key = $Way }) -eq $Ben3) (Get-ItemKey @{ Key = $Way }) }
+Reset-Fake
+$K = [FakeKey]::CurrentUser.CreateSubKey('Software\Bentley'); $K.SetValue('', 'top', 'String'); $K.SetValue('Bin', [byte[]](1, 2), 'Binary')
+$K = [FakeKey]::CurrentUser.CreateSubKey('Software\Bentley\ProjectWise\NetworkConfig\Dns'); $K.SetValue('test', 'one', 'String'); $K.SetValue('Num', 7, 'DWord')
+$null = [FakeKey]::CurrentUser.CreateSubKey('Software\Bentley\Empty'); $K = [FakeKey]::CurrentUser.CreateSubKey('Software\BentleyOther'); $K.SetValue('x', 1, 'DWord')
+function Get-Tree3 { (@([FakeKey]::All.Keys | Where-Object { $_ -like 'HKCU\Software\Bentley*' } | Sort-Object | ForEach-Object { $At = $_; "$At=" + ((@([FakeKey]::All[$At].Keys) | Sort-Object | ForEach-Object { "$($_):$(Get-Fake $At $_)" }) -join ',') }) -join ' ') }
+$Was3 = Get-Tree3
+$Said = Invoke-Job3 'Detect.ps1'; Check 'It finds the key' ($Said -like 'Not compliant: the key HKCU\Software\Bentley is still there|1') $Said
+$Said = Invoke-Job3 'Remediate.ps1'; Check 'Report only leaves the key' ($Said -like 'REPORT ONLY*Would delete HKCU\Software\Bentley and everything in it|0' -and (Get-Tree3) -eq $Was3) $Said
+$Said = Invoke-Job3 'Remediate.ps1' 'yes'; Check 'The whole key goes, and one with a similar name stays' ($Said -like 'Fixed. Deleted*|0' -and (Get-Tree3) -eq 'HKCU\Software\BentleyOther=x:DWord:1') "$Said $(Get-Tree3)"
+Check 'It can run twice' ((Invoke-Job3 'Remediate.ps1' 'yes') -eq 'Compliant|0' -and (Invoke-Job3 'Detect.ps1') -like '*|0')
+$Said = Invoke-Job3 'Undo.ps1'; Check 'Undo brings back the whole key, with empty keys too' ((Get-Tree3) -eq $Was3 -and $Said -like '*|0') "$Said`n$(Get-Tree3)`n$Was3"
+Test-Task; Check 'It passes its own checks' ($Fails -eq 0) (($Rows | Where-Object { $_.State -eq 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')
+$Text = [IO.File]::ReadAllText((Join-Path (Split-Path (New-TaskTest '' '' $false)) 'Test.ps1')); Check 'The Sandbox test makes the key first' ($Text -match 'Made the key HKCU\\Software\\Bentley' -and $Text -match "Run 'Undo.ps1'") $Text
+$Threw = try { Set-TaskItem -1 (New-RegItem "$Ben3\ProjectWise" 'x' '1' 'String' 'Add or change a value'); '' } catch { "$_" }; Check 'It will not remove a key and set a value in it' ($Threw -like '*could never be right*' -and $Task.Items.Count -eq 1) $Threw
+foreach ($No in 'HKLM\SOFTWARE', 'HKCU\Software', 'HKCU\Software\Microsoft', 'HKLM\SOFTWARE\Microsoft\Office', 'HKLM\SOFTWARE\WOW6432Node\Microsoft', 'HKLM\SOFTWARE\WOW6432Node', 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion', 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System', 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', 'HKLM\SYSTEM\CurrentControlSet\Services\Spooler', 'HKCU\Environment', 'HKLM\SOFTWARE\Classes\.txt', 'HKLM\SOFTWARE\Policies', 'HKLM\SOFTWARE\Policies\Microsoft\Windows', 'HKLM\SOFTWARE\MERO-Deploy\Undo') { Check "It will not remove all of $No" (Test-Refused (New-RegItem $No '' '' 'String' 'Remove a whole key') 'too close|only removes whole keys|not a full') $Said3 }
+foreach ($Yes in 'HKLM\SOFTWARE\Bentley', 'HKLM\SOFTWARE\WOW6432Node\Bentley', 'HKLM\SOFTWARE\Policies\Google', 'HKLM\SOFTWARE\Policies\Microsoft\Edge', 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{12345678-1234-1234-1234-123456789012}', 'HKCU\Software\Microsoft\Office\15.0') { Check "It can remove all of $Yes" (-not (Test-Refused (New-RegItem $Yes '' '' 'String' 'Remove a whole key') '.')) $Said3 }
+Check 'HKEY_CLASSES_ROOT and HKEY_USERS are explained' ((Test-Refused (New-RegItem 'Computer\HKEY_CLASSES_ROOT\App' 'x' '1') 'Classes for everyone') -and (Test-Refused (New-RegItem 'Computer\HKEY_USERS\S-1-5-21\Software\App' 'x' '1') 'HKEY_CURRENT_USER instead'))
+Check 'A blank value name points to Remove a whole key' (Test-Refused (New-RegItem $Ben3 '' '' 'String' 'Remove a value') 'pick Remove a whole key') $Said3
+Check 'The new names of the types work' ((Get-ItemData @{ Data = 'a'; Type = 'String' })[1] -eq 'String' -and (Get-ItemData @{ Data = '%a%'; Type = 'String with %variables%' })[1] -eq 'ExpandString' -and (Get-ItemData @{ Data = '5'; Type = 'DWORD (number)' })[1] -eq 'DWord' -and (Get-ItemData @{ Data = '5'; Type = 'QWORD (big number)' })[1] -eq 'QWord')
+Check 'Each choice means one thing' ((@('Add or change a value', 'Remove a value', 'Remove a whole key', 'Gone', 'Set to this' | ForEach-Object { @(Get-ItemWant @{ Want = $_ }).Count }) -join '') -eq '11111' -and @(Get-ItemTell (New-RegItem $Ben3 '' '' 'String' 'Remove a whole key')).Count -eq 1)
+Check 'The form says in words what will happen' ((Get-ItemTell (New-RegItem 'Computer\HKEY_CURRENT_USER\Software\Bentley' '' '' 'String' 'Remove a whole key')) -like 'Removes HKCU\Software\Bentley and everything inside it*' -and (Get-ItemTell (New-RegItem $Ben3 'test' '' 'String' 'Remove a value')) -like 'Removes only the value test*' -and (Get-ItemTell (New-RegItem $Ben3 'test' '1' 'String' 'Add or change a value')) -like 'Sets test to 1 in*')
+$script:Task = $null
+if ($OnWindows) {    # for real, under HKCU, in a key only this test uses
+    $Real4 = "Software\MERO-Test-Key-$PID"
+    New-Task 'Real key' 'Pair' $Jobs3 ''; Set-TaskItem -1 (New-RegItem "Computer\HKEY_CURRENT_USER\$Real4" '' '' 'String' 'Remove a whole key')
+    try {
+        $K = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$Real4\Sub\a/b"); $K.SetValue('test', 'one'); $K.SetValue('Raw', [byte[]](1, 2), 'None'); $K.SetValue('Many', [string[]]('a', 'b'), 'MultiString'); $K.Close(); [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$Real4\Empty").Close()
+        $Go4 = { param($File) $Said = & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Task.Folder $File) 2>&1; "$Said|$LASTEXITCODE" }
+        $Said = & $Go4 'Detect.ps1';    Check 'Real key: detection returns 1' ($Said -like 'Not compliant*|1') $Said
+        $Said = & $Go4 'Remediate.ps1'; Check 'Real key: it is removed' ($Said -like 'Fixed.*|0' -and -not (Test-Path "HKCU:\$Real4")) $Said
+        $Said = & $Go4 'Undo.ps1'
+        $K = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$Real4\Sub\a/b"); $Back4 = if ($K) { "$($K.GetValue('test')) $($K.GetValueKind('Raw')) $($K.GetValue('Raw') -join ',') $($K.GetValue('Many') -join ',')"; $K.Close() }
+        Check 'Real key: undo puts it all back' ($Said -like '*|0' -and $Back4 -eq 'one None 1,2 a,b' -and (Test-Path "HKCU:\$Real4\Empty")) "$Said / $Back4"
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($Real4, $false)
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree("SOFTWARE\MERO-Deploy\Undo\$($Task.Id)", $false)
+        Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "MERO\Logs\$($Task.Id).log") -Force -ErrorAction SilentlyContinue
+        $script:Task = $null
+    }
+}
+
+# Detect only, or detect and remediate
+New-Task 'Only look' 'Pair' $Jobs3 '' -DetectOnly
+Set-TaskItem -1 (New-RegItem 'HKCU\Software\Bentley' 'Test' '' 'String' 'Remove a value')
+$Files3 = { (@(Get-ChildItem -LiteralPath $Task.Folder).Name | Sort-Object) -join ',' }
+Check 'Detect only makes the detection and nothing that changes a PC' ((& $Files3) -eq 'Detect.ps1,How to use in Intune.txt,Studio job.json') (& $Files3)
+Test-Task
+Check 'Detect only passes its checks, and Intune leaves the remediation empty' ($Fails -eq 0 -and ($Intune | Where-Object { $_.Name -like 'Remediation script*' }).Value -eq 'Leave empty') (($Rows | Where-Object { $_.State -eq 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')
+Check 'The steps say the same' ([IO.File]::ReadAllText((Join-Path $Task.Folder 'How to use in Intune.txt')) -match 'Leave empty' -and [IO.File]::ReadAllText((Join-Path $Task.Folder 'How to use in Intune.txt')) -notmatch 'Undo')
+Reset-Fake; $K = [FakeKey]::CurrentUser.CreateSubKey('Software\Bentley'); $K.SetValue('Test', 'x', 'String')
+$Said = Invoke-Job3 'Detect.ps1'; Check 'Detect only finds it and leaves it' ($Said -like 'Not compliant*|1' -and (Get-Fake 'HKCU\Software\Bentley' 'Test') -eq 'String:x') $Said
+$Text = [IO.File]::ReadAllText((Join-Path (Split-Path (New-TaskTest '' '' $false)) 'Test.ps1')); Check 'Its Sandbox test only looks' ($Text -match "Run 'Detect.ps1'" -and $Text -notmatch "Run 'Remediate.ps1'|Run 'Undo.ps1'")
+$At3 = $Task.Folder; Read-Task @(Find-Task $At3)[0]; Check 'It is still detect only when it is opened again' ($Task.DetectOnly -and -not $Task.Remediate)
+$Task.DetectOnly = $false; Save-Task; Set-TaskScript; Test-Task
+Check 'Detect and remediate adds the fix and the undo' ((& $Files3) -eq 'Detect.ps1,How to use in Intune.txt,Remediate.ps1,Studio job.json,Undo.ps1' -and $Fails -eq 0 -and [IO.File]::ReadAllText($Task.Remediate) -match '(?m)^\$ReportOnly = \$false') (& $Files3)
+$Said = Invoke-Job3 'Remediate.ps1' 'yes'; Check 'And it really fixes it' ($Said -like 'Fixed.*|0' -and (Get-Fake 'HKCU\Software\Bentley' 'Test') -eq 'none') $Said
+$Task.DetectOnly = $true; Save-Task; Set-TaskScript; Check 'Going back to detect only takes the fix away' ((& $Files3) -eq 'Detect.ps1,How to use in Intune.txt,Studio job.json') (& $Files3)
+$Job3 = Join-Path $At3 $TaskFile; [IO.File]::WriteAllText($Job3, ([IO.File]::ReadAllText($Job3) -replace '"DetectOnly":\s*true', '"ReportOnly": true')); Read-Task @(Find-Task $At3)[0]
+Check 'A job saved with Report only on opens as detect only' ($Task.DetectOnly -eq $true)
+[IO.File]::WriteAllText($Job3, ([IO.File]::ReadAllText($Job3) -replace '"ReportOnly":\s*true', '"ReportOnly": false')); Read-Task @(Find-Task $At3)[0]; Check 'And one with it off as detect and remediate' ($Task.DetectOnly -eq $false)
+$script:Task = $null
+
+# Short scripts for small registry jobs
+$LongScripts = $false
+$Read3 = { param($File) [IO.File]::ReadAllText((Join-Path $Task.Folder $File)) }
+$Len3  = { param($File) @((& $Read3 $File).Trim() -split "`r`n" | Select-Object -Skip 8 | Where-Object { $_ }).Count }    # lines of code, without the header
+New-Task 'Short key' 'Pair' $Jobs3 'Kevin'; Set-TaskItem -1 (New-RegItem $Ben3 '' '' 'String' 'Remove a whole key')
+Check 'One key makes a short detection' ((& $Len3 'Detect.ps1') -le 6) (& $Read3 'Detect.ps1')
+Check 'And a short fix that keeps a copy first' ((& $Len3 'Remediate.ps1') -le 22 -and (& $Read3 'Remediate.ps1') -match 'reg\.exe "export `"HKCU\\Software\\Bentley`"') (& $Read3 'Remediate.ps1')
+Test-Task; Check 'Short scripts pass the checks' ($Fails -eq 0 -and -not @($Rows | Where-Object { $_.State -eq 'WARN' -and $_.Text -notlike '*other people*' })) (($Rows | Where-Object { $_.State -in 'FAIL', 'WARN' } | ForEach-Object { $_.Text }) -join ' | ')
+[IO.File]::WriteAllText($Task.Detect, (& $Read3 'Detect.ps1').Replace("HKCU:\Software\Bentley'", "HKCU:\Software\Other'")); Test-Task
+Check 'A short script changed by hand no longer matches' ($Fails -and @($Rows | Where-Object { $_.Text -like 'The list in Detect.ps1 is not the same*' }).Count -eq 1)
+Save-Task
+foreach ($One in @{ N = 'more than three things'; Add = 3 }, @{ N = 'a path with a / in it'; Key = 'HKCU\Software\App\a/b' }) {
+    New-Task "Long $($One.N -replace '\W')" 'Pair' $Jobs3 ''
+    if ($One.Add) { 0..3 | ForEach-Object { Set-TaskItem -1 (New-RegItem 'HKCU\Software\App' "v$_" '1') } } else { Set-TaskItem -1 (New-RegItem $One.Key '' '' 'String' 'Remove a whole key') }
+    Check "The longer script is used for $($One.N)" ((& $Read3 'Detect.ps1') -match '(?m)^\$Items = @\(')
+}
+New-Task 'Mixed kinds' 'Pair' $Jobs3 ''; Set-TaskItem -1 (New-RegItem 'HKLM\SOFTWARE\App' 'Mode' "it's" 'String')
+Check 'One value with an undo has a short detection and the longer fix' ((& $Read3 'Detect.ps1') -match '\$Bad = @\(\)' -and (& $Read3 'Remediate.ps1') -match '\$Items = @\(' -and (& $Read3 'Detect.ps1') -match 'sysnative')
+Test-Task; Check 'That passes the checks too' ($Fails -eq 0) (($Rows | Where-Object { $_.State -eq 'FAIL' } | ForEach-Object { $_.Text }) -join ' | ')
+$Task.Undo = $false; Save-Task; Check 'Without the undo, both are short' ((& $Read3 'Remediate.ps1') -match "SetValue\('HKEY_LOCAL_MACHINE\\SOFTWARE\\App', 'Mode', 'it''s', 'String'\)") (& $Read3 'Remediate.ps1')
+if ($OnWindows) {    # for real, in a key only this test uses
+    $Real5 = "Software\MERO-Test-Short-$PID"; $Hk = [Microsoft.Win32.Registry]::CurrentUser
+    $Go5 = { param($File) $Said = & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Task.Folder $File) 2>&1; "$Said|$LASTEXITCODE" }
+    try {
+        New-Task 'Real short key' 'Pair' $Jobs3 ''; Set-TaskItem -1 (New-RegItem "Computer\HKEY_CURRENT_USER\$Real5\Whole it's" '' '' 'String' 'Remove a whole key')
+        $K = $Hk.CreateSubKey("$Real5\Whole it's\Sub"); $K.SetValue('test', 'one'); $K.SetValue('Many', [string[]]('a', 'b'), 'MultiString'); $K.Close()
+        $Said = & $Go5 'Detect.ps1';    Check 'Real short: the key is found' ($Said -like 'Not compliant: the key*still there|1') $Said
+        $Said = & $Go5 'Remediate.ps1'; Check 'Real short: the key is removed' ($Said -eq 'Fixed|0' -and -not $Hk.OpenSubKey("$Real5\Whole it's")) $Said
+        $Said = & $Go5 'Detect.ps1';    Check 'Real short: then it is compliant' ($Said -eq 'Compliant|0') $Said
+        $Said = & $Go5 'Remediate.ps1'; Check 'Real short: the fix can run twice' ($Said -eq 'Fixed|0') $Said
+        $Said = & $Go5 'Undo.ps1'; $K = $Hk.OpenSubKey("$Real5\Whole it's\Sub"); $Back5 = if ($K) { "$($K.GetValue('test')) $($K.GetValue('Many') -join ',')"; $K.Close() }
+        Check 'Real short: undo puts the key back' ($Said -eq 'Put back 1 registry items|0' -and $Back5 -eq 'one a,b') "$Said / $Back5"
+        New-Task 'Real short values' 'Pair' $Jobs3 ''; $Task.Undo = $false
+        Set-TaskItem -1 (New-RegItem "HKCU\$Real5" 'Number' '0x80000000' 'DWORD (number)' 'Add or change a value'); Set-TaskItem -1 (New-RegItem "HKCU\$Real5" 'Words' "it's" 'String' 'Add or change a value'); Set-TaskItem -1 (New-RegItem "HKCU\$Real5" 'test' '' 'String' 'Remove a value')
+        $K = $Hk.CreateSubKey($Real5); $K.SetValue('test', ''); $K.SetValue('Number', '-2147483648'); $K.Close()
+        $Said = & $Go5 'Detect.ps1';    Check 'Real short: every wrong value is found, and the wrong type too' ($Said -like 'Not compliant:*Number*Words*test*|1') $Said
+        $Said = & $Go5 'Remediate.ps1'; $K = $Hk.OpenSubKey($Real5); $Back5 = "$($K.GetValueKind('Number')) $($K.GetValue('Number')) $($K.GetValue('Words')) $('test' -in $K.GetValueNames())"; $K.Close()
+        Check 'Real short: the values are put right' ($Said -eq 'Fixed|0' -and $Back5 -eq "DWord -2147483648 it's False") "$Said / $Back5"
+        $Said = & $Go5 'Detect.ps1';    Check 'Real short: the values are then compliant' ($Said -eq 'Compliant|0') $Said
+    } finally {
+        $Hk.DeleteSubKeyTree($Real5, $false)
+        Get-ChildItem (Join-Path $env:LOCALAPPDATA 'MERO\Undo') -Filter 'Real-short-*.reg' -ErrorAction SilentlyContinue | Remove-Item -Force
+        foreach ($Left in Get-ChildItem 'HKCU:\Software\MERO-Deploy\Undo' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'Real-short-*' }) { Remove-Item -LiteralPath $Left.PSPath -Recurse -Force }
+    }
+}
+$script:Task = $null
+
+# Opened twice
+$Cmd3 = [IO.File]::ReadAllText((Join-Path (Split-Path $Template) 'MERO-Deploy-Studio.cmd'))
+Check 'A second copy gets its own error file, so it can say Studio is already running' ($Cmd3 -match 'error-%RANDOM%\.txt' -and $StudioText -match "Local\\MERO\.DeployStudio" -and $StudioText -match 'already running')
 
 Remove-Item -LiteralPath $Temp -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "`n$script:Good passed, $script:Bad failed"
