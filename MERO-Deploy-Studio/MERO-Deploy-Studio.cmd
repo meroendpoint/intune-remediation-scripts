@@ -10,9 +10,10 @@ if exist "%~dp0Template\MERO-Deploy-Studio.ps1" set "APP=%~dp0Template\"
 if not exist "%APP%MERO-Deploy-App.ps1" goto missing
 if not exist "%APP%MERO-Deploy-Studio.ps1" goto missing
 
-set "ERR=%TEMP%\MERO-Deploy-Studio-error.txt"
+rem Its own name each time, because a second copy cannot use the file while the first is open.
+set "ERR=%TEMP%\MERO-Deploy-Studio-error-%RANDOM%.txt"
 rem One line, because this file can be moved while Studio is open.
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%APP%MERO-Deploy-Studio.ps1" "%~1" 2>"%ERR%" || start "" "%SystemRoot%\System32\notepad.exe" "%ERR%" & exit
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%APP%MERO-Deploy-Studio.ps1" "%~1" 2>"%ERR%" && del "%ERR%" || start "" "%SystemRoot%\System32\notepad.exe" "%ERR%" & exit
 
 :missing
 echo.

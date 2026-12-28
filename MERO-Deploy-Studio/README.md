@@ -37,6 +37,19 @@ Put settings on the install line, use an MST you already have, or let Studio mak
 
 The vendor's MSI is never touched, and the properties that say which app it is, such as `ProductCode`, are locked.
 
+## Scripts and Remediations
+
+Say what should be true on a PC, and Studio writes the Intune scripts from that one list. It makes a **Proactive Remediation** (`Detect.ps1` and `Remediate.ps1`) or a **Platform Script**, and can switch from one to the other.
+
+- **What can go on the list:** a registry value to add, change or remove, a whole registry key to remove, an app that should not be there, a file or folder that should be gone (or only its old files), and your own lines
+- **Small jobs get short scripts.** One to three registry items make a script you can read in a few seconds. Bigger jobs get a longer one, with a log
+- **Both scripts always match**, because they are written from the same list
+- **It checks its own fix.** After fixing, it looks again, and only returns 0 if that passes
+- **Detect only, or Detect and remediate.** Detect only makes just `Detect.ps1` and changes nothing. Detect and remediate adds the fix, and `Undo.ps1` puts back the registry values and keys each PC had before (not special permissions on a key)
+- **As System, it is careful:** it does not run an uninstaller that ordinary users can change, does not delete through a link, and will not delete Windows folders or people's own files
+- **Test in Sandbox** sets up the problem, detects it, fixes it, detects again, then tests the undo
+- **Check scripts you already have**, one job or a whole folder: PowerShell 7 code, a detection that never returns 1, scripts that wait for an answer or restart the PC, passwords, and two scripts that are not about the same thing. Nothing is run or changed
+
 ## Remove old versions with Intune Remediations
 
 Choose **More > Make old version remediation**. Studio writes `Detect.ps1`, `Remediate.ps1` and the steps for Intune. The scripts are careful:
@@ -120,6 +133,20 @@ Allow for the whole job in Intune. A 15 minute warning and a 40 minute limit lea
 - An .msi only gets its own log when nothing is hidden and there is no transform, because Windows writes every setting into that log
 
 Keep Studio and your packages in a folder that only you and administrators can change. Check package warns if other people can.
+
+## What changed in 7.8
+
+Packages made with 6.9 to 7.7 are still safe and need nothing done. The deployment script has not changed.
+
+- New: **Scripts and Remediations** on the start page and under More, for Proactive Remediations and Platform Scripts. Say what should be true on a PC, and Studio writes the scripts
+- New: add, change or remove a registry value, or remove a whole key. Paste the path straight from Registry Editor, and Studio says in words what will happen
+- New: pick **Detect only** or **Detect and remediate**. Detect only makes just the detection script and changes nothing
+- New: small registry jobs get short scripts you can read in a few seconds. In Intune the scripts say Compliant or Not compliant
+- New: an undo script that puts back the registry values and keys each PC had before
+- New: a check of the detection and remediation scripts you already have, one job or a whole folder. **Open package** opens them too
+- New: a Sandbox test for both kinds, with the undo
+- Fixed: opening Studio twice opened an empty Notepad. It now says Studio is already running, and brings it to the front
+- Changed: **Make old version remediation** is now inside Scripts and Remediations, and still under More
 
 ## What changed in 7.7
 
