@@ -31,7 +31,7 @@ footer { color:var(--mute); border-top:1px solid var(--line); padding-top:16px }
 <header><b>MERO Deploy Studio</b><span>Help. This page is on your PC and works offline.</span></header>
 <div class="page">
 <nav aria-label="Help sections">
-<a href="#start">Getting started</a><a href="#edit">Edit script</a><a href="#switches">Silent switches</a><a href="#remove">Removing and updating</a><a href="#logs">Logs and exit codes</a><a href="#trouble">If something goes wrong</a>
+<a href="#start">Getting started</a><a href="#edit">Edit script</a><a href="#switches">Silent switches</a><a href="#remove">Removing and updating</a><a href="#scripts">Scripts and Remediations</a><a href="#logs">Logs and exit codes</a><a href="#trouble">If something goes wrong</a>
 </nav>
 <main>
 <section id="start"><h2>Getting started</h2>
@@ -78,6 +78,25 @@ footer { color:var(--mute); border-top:1px solid var(--line); padding-top:16px }
 <tr><td>Package the next version</td><td><b>More &gt; Update to a new version</b>. Your settings and steps are kept.</td></tr>
 <tr><td>Only remove an app</td><td><b>More &gt; Make a removal package</b>. Press <b>Pick an app on this PC</b> to fill in the form.</td></tr>
 </table></div></section>
+
+<section id="scripts"><h2>Scripts and Remediations</h2>
+<p>On the start page, or under <b>More</b>. You say what should be true on a PC, and Studio writes the scripts for Intune. No package is needed.</p>
+<div class="wide"><table><tr><th></th><th>Proactive Remediation</th><th>Platform Script</th></tr>
+<tr><td>Best for</td><td>Keeping something that way</td><td>Setting something up once</td></tr>
+<tr><td>Runs</td><td>Hourly, daily or once, as you set in Intune</td><td>Once on each PC. Up to three more times if it fails</td></tr>
+<tr><td>Files</td><td><code>Detect.ps1</code> and <code>Remediate.ps1</code></td><td><code>Platform-Script.ps1</code></td></tr>
+<tr><td>Licence</td><td>Windows Enterprise E3 or E5</td><td>Any Intune licence</td></tr></table></div>
+<h3>What can go on the list</h3>
+<ul><li><b>Registry value or key.</b> Copy the path at the top of Registry Editor, such as <code>Computer\HKEY_CURRENT_USER\Software\Bentley</code>, and paste it. Then pick one: add or change a value, remove a value, or remove a whole key with everything in it. Studio will not remove keys that belong to Windows.</li>
+<li><b>App is not installed.</b> Removes every version. Other apps with a similar name are left alone.</li>
+<li><b>File or folder is gone.</b> All of it, or only files older than so many days.</li>
+<li><b>My own lines.</b> One box that checks, one that fixes. The check has to end with <code>$true</code> when the PC is right. Do not use <code>exit</code>.</li></ul>
+<h3>Detect only, or Detect and remediate</h3>
+<p><b>Detect only</b> makes <code>Detect.ps1</code>. Intune shows which PCs have the problem and nothing is changed. <b>Detect and remediate</b> also makes <code>Remediate.ps1</code>, which fixes it as soon as you assign it. You can switch in <b>Build</b> at any time.</p>
+<h3>Going back</h3>
+<p>Take the assignment off first, then send <code>Undo.ps1</code> to the same group as a Platform Script. It puts back the registry values and keys each PC had. It cannot bring back apps or files.</p>
+<h3>Scripts you already have</h3>
+<p><b>Check scripts you already have</b> reads a folder, with one job in it or many, and changes nothing. It finds things like code that only works in PowerShell 7, a detection that never returns 1, and two scripts that are not about the same thing.</p></section>
 
 <section id="logs"><h2>Logs and exit codes</h2>
 <p>Every run writes a log in <code>C:\Windows\Logs\Software</code>, named after the app. Look there first.</p>

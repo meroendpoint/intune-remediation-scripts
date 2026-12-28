@@ -13,7 +13,10 @@
     Test in Sandbox:  installs and uninstalls it in a throwaway Windows
     Wrap for Intune:  makes the .intunewin file with Microsoft's own tool
     Recipe:           a handover document with the MERO logo and yours
-    Remediation:      Intune Remediations scripts that clear up old versions
+    Scripts and Remediations:
+                      Proactive Remediations and Platform Scripts, written from one list and checked,
+                      and a check of the ones you already have
+    Old versions:     Intune Remediations scripts that clear up old versions
     Remember app:     keeps the switches of your own apps in My apps.csv for next time
     Help:             press F1
 
@@ -34,12 +37,12 @@
 
     No window:  powershell.exe -ExecutionPolicy Bypass -File Template\MERO-Deploy-Studio.ps1 -Folder C:\Package -Report C:\Temp\Report.html
                 Checks only, saves the report and exits with 1 if anything failed
-                Point it at a folder of packages to check them all
+                Point it at a folder of packages, or of detection and remediation scripts, to check them all
 .NOTES
     Company:        MERO Corporation
     Author:         MERO Endpoint
-    Date:           27/12/2026
-    Version:        7.7
+    Date:           28/12/2026
+    Version:        7.8
 #>
 
 param([string]$Folder, [string]$Report)
@@ -842,6 +845,10 @@ function New-SandboxTest($Old, $OldArgs, $Online) {    # returns the .wsb file t
     }
     $Test = Fill $SandboxTest @{ '@@STEPS@@' = $Steps -join "`r`n"; '@@SILENT@@' = $(if ($Pack.Silent) { '-Silent' }); '@@SCRIPT@@' = Quote $Pack.Script; '@@MATCHING@@' = $Shared['Test-AppName']; '@@APP@@' = Quote $Pack.App; '@@BRANCH@@' = Quote $Pack.Set.Branch }
     Set-Content (Join-Path $Temp 'Test.ps1') $Test -Encoding UTF8
+    Save-Wsb $Temp $Online
+}
+
+function Save-Wsb($Temp, $Online) {    # the file that opens the Sandbox and runs Test.ps1 in it
     $File = Join-Path $Temp 'Test.wsb'
     [IO.File]::WriteAllText($File, @"
 <Configuration>
@@ -1682,7 +1689,8 @@ function Set-PackageFolder($Path) {    # pick either the package folder or the s
     $Path  = (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName.TrimEnd('\')
     $Inner = Join-Path $Path 'Package'
     if (Get-ChildItem -LiteralPath $Inner -Filter 'MERO-Deploy-*.ps1' -ErrorAction SilentlyContinue) { $Path = $Inner }
-    $script:Whole  = $null
+    $script:Whole  = $script:Task = $null
+    $script:Choose = $script:WholeTask = $false
     $script:Folder = $Path
 }
 
@@ -1703,14 +1711,19 @@ function Test-AllPackage($Path) {    # checks them all and returns one page
         [pscustomobject]@{ Folder = $Dir; Name = $(if ($Pack) { Get-PackageName } else { Split-Path $Dir -Leaf }); Fails = $Fails; Warns = @($Rows | Where-Object { $_.State -eq 'WARN' }).Count
                            First = (@($Rows | Where-Object { $_.State -eq 'FAIL' }) + @($Rows | Where-Object { $_.State -eq 'WARN' }) | Select-Object -First 1).Text; Old = ($Made -and $Made -lt $Newest -and $Made -lt [version]'4.3') }    # 4.3 is still safe
     })
+    Get-WholePage $Path
+}
+
+function Get-WholePage($Path) {    # the page for a whole folder, of packages or of scripts
+    $Word = if ($WholeTask) { 'use' } else { 'wrap' }
     $Bad  = @($Found | Where-Object { $_.Fails })
     $Look = @($Found | Where-Object { -not $_.Fails -and $_.Warns })
     $Good = @($Found | Where-Object { -not $_.Fails -and -not $_.Warns })
     $script:Fails = $Bad.Count
-    $script:Verdict = "$($Good.Count) of $($Found.Count) ready to wrap"
+    $script:Verdict = "$($Good.Count) of $($Found.Count) ready to $Word"
     $Page  = $Style + "<div class='hero'><div class='wrap'><div class='top'><div class='brand'><span class='mark' style='color:#0B0F17'>&gt;_</span>MERO <span>Deploy Studio</span></div><div class='when'>$(Get-Date -Format 'dd/MM/yyyy HH:mm')</div></div>"
-    $Page += "<div class='kick'>FOLDER CHECK RESULTS</div><h1>$Verdict</h1><div class='did'>Studio checked every package in this folder. Nothing has been installed.</div><div class='path' style='padding-bottom:22px'>$([Net.WebUtility]::HtmlEncode($Path))</div></div></div><div class='wrap main'>"
-    foreach ($Part in @('Fix these', $Bad, 'FAIL'), @('Look at these', $Look, 'WARN'), @('Ready to wrap', $Good, 'PASS')) {
+    $Page += "<div class='kick'>FOLDER CHECK RESULTS</div><h1>$Verdict</h1><div class='did'>Studio checked every $(if ($WholeTask) { 'job' } else { 'package' }) in this folder. Nothing has been $(if ($WholeTask) { 'run' } else { 'installed' }).</div><div class='path' style='padding-bottom:22px'>$([Net.WebUtility]::HtmlEncode($Path))</div></div></div><div class='wrap main'>"
+    foreach ($Part in @('Fix these', $Bad, 'FAIL'), @('Look at these', $Look, 'WARN'), @("Ready to $Word", $Good, 'PASS')) {
         if (-not $Part[1]) { continue }
         $Page += "<h2>$($Part[0]) ($($Part[1].Count))</h2><div class='box'>"
         foreach ($One in $Part[1]) {
@@ -1746,7 +1759,10 @@ function Test-Package {
     if ($Extra) { Add WARN "These files will be left out when you wrap: $($Extra.Name -join ', ')" 'If the package needs one of them, wrap it by hand instead.' }
     Add INFO "$($All.Count) files, $([Math]::Round(($All | Measure-Object Length -Sum).Sum / 1MB, 1)) MB"
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()    # let go of the .msi
+    Close-Check
+}
 
+function Close-Check {    # counts what was found, says what is different from last time, and makes the report
     $script:Fails = @($Rows | Where-Object { $_.State -eq 'FAIL' }).Count
     $script:Note  = ''
     if ($null -ne $Previous) {    # Check package was pressed, so say what is different
@@ -1758,6 +1774,897 @@ function Test-Package {
     }
     $script:Html  = Get-Page
     $script:JustMade = $false
+}
+
+# ---- Scripts and Remediations: one list of what should be true on a PC, and the Intune scripts written from it ----
+$TaskFile = 'Studio job.json'    # the list, kept beside the scripts so it can be opened again
+
+$ItemKinds = [ordered]@{    # what can be on the list: words, icon, and the boxes to fill in (name, label, height or choices)
+    Registry = @{ Text = 'Registry value or key'; Icon = 'E90F'; Ask = @(    # after the choices or height: an example, and which choices of Want it is shown for
+        @('Want', 'What do you want to do?', @('Add or change a value', 'Remove a value', 'Remove a whole key')),
+        @('Key', 'Registry key. Copy the path at the top of Registry Editor and paste it here', $null, 'Example: Computer\HKEY_CURRENT_USER\Software\Bentley\ProjectWise'),
+        @('Name', 'Value name', $null, 'Example: test   (the Name column on the right in Registry Editor)', @('Add or change a value', 'Remove a value')),
+        @('Type', 'Type', @('String', 'DWORD (number)', 'QWORD (big number)', 'String with %variables%'), $null, @('Add or change a value')),
+        @('Data', 'Value data', $null, 'Example: 1   (the Data column in Registry Editor)', @('Add or change a value'))) }
+    App      = @{ Text = 'App is not installed'; Icon = 'E74D'; Ask = @(@('AppName', 'App name, as shown in Add or Remove Programs'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version, such as /S'), @('CloseApps', 'Process names it uses, such as vlc (commas for more than one)'), @('IfOpen', 'If one of those is open', @('Wait for the next run', 'Close it')), @('Services', 'Services to stop first (blank = none, commas for more than one)'), @('Who', 'Installed for', @('Everyone on the PC', 'One user, for themselves'))) }
+    File     = @{ Text = 'File or folder is gone'; Icon = 'E8B7'; Ask = @(@('Path', 'Full path, such as C:\swsetup or %LOCALAPPDATA%\App'), @('Days', 'Only delete files older than this many days, and keep the folder (blank = delete all of it)')) }
+    Own      = @{ Text = 'My own lines'; Icon = 'E943'; Ask = @(@('About', 'What it does, in a few words'), @('Test', 'Lines that check it. The last thing they give has to be $true when the PC is right', 110), @('Fix', 'Lines that fix it', 110), @('Side', 'Runs as', @('System', 'The signed-in user'))) }
+}
+
+function Get-ItemSide($Item) {    # who has to run it: System, or the signed-in user
+    switch ($Item.Is) {
+        'Registry' { if ((Get-ItemKey $Item) -match '^HKCU\b') { 'User' } else { 'System' } }
+        'App'      { if ($Item.Who -like 'One user*') { 'User' } else { 'System' } }
+        'File'     { if ("$($Item.Path)".Trim() -match '^(%(APPDATA|LOCALAPPDATA|USERPROFILE)%|\$env:(APPDATA|LOCALAPPDATA|USERPROFILE)|AppData[\\/])') { 'User' } else { 'System' } }
+        default    { if ($Item.Side -like '*user*') { 'User' } else { 'System' } }
+    }
+}
+
+function Get-ItemWant($Item) { switch -wildcard ("$($Item.Want)") { '*whole key' { 'Key'; break } 'Remove*' { 'Value'; break } 'Gone' { 'Value' } default { 'Set' } } }    # Gone and Set to this are from the first 7.8
+function Get-ItemKey($Item) { "$($Item.Key)".Trim(' "[]').TrimEnd('\') -replace '^[^\\:]+\\(?=HK(EY_|LM|CU))' -replace '^Registry::' -replace '^(HKLM|HKEY_LOCAL_MACHINE):?\\', 'HKLM\' -replace '^(HKCU|HKEY_CURRENT_USER):?\\', 'HKCU\' }
+function Get-ItemName($Item) { "$($Item.Name)".Trim() -replace '^\(default\)$' }
+function Split-List($Text) { @("$Text" -split ',' | ForEach-Object { $_.Trim() -replace '\.exe$' } | Where-Object { $_ }) }
+function Join-Quote($List) { if ($List) { ($List | ForEach-Object { Quote $_ }) -join ', ' } else { "''" } }
+
+function Get-ItemPath($Item) {    # the path to delete, once it is known to be safe. Throws if it is too close to Windows or to people's own files
+    $Path = "$($Item.Path)".Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+    if ((Get-ItemSide $Item) -eq 'User') {
+        $Path = Get-ProfilePath $Path
+        if ($Path -notmatch '^AppData\\(Local|LocalLow|Roaming)\\.' -or $Path -match '^AppData\\[^\\]+\\(Microsoft|Packages|Programs|Temp)(\\(Windows|WindowsApps|Credentials|Protect|Crypto|Vault|Outlook|Signatures|Office|SystemCertificates|Edge|Word|Excel|Templates|OneNote)(\\.*)?)?$') { throw 'That could remove people''s own files or Windows settings. Give the app folder, such as %LOCALAPPDATA%\App.' }
+        return $Path
+    }
+    if ($Path -match '^[A-Za-z]:\\Users\\Public\\Desktop\\[^\\/:*?"<>|]+\.(lnk|url)$') { return $Path }    # a shortcut everyone sees
+    if ($Path -match '^[A-Za-z]:\\Users\\') { throw 'That is inside a user profile. Use %LOCALAPPDATA%\App or %APPDATA%\App instead, and it will run as the signed-in user.' }
+    $Guard = '^[A-Za-z]:\\(Windows|Windows\.old|Recovery|Boot|EFI|PerfLogs|Program Files|Program Files \(x86\)|ProgramData|Users|Documents and Settings|System Volume Information|\$[^\\]*)$',
+             '^[A-Za-z]:\\(Windows|Recovery|Boot|EFI|System Volume Information|\$[^\\]*)\\',
+             '^[A-Za-z]:\\ProgramData\\(Microsoft|Packages|Package Cache|ssh)(\\|$)',
+             '^[A-Za-z]:\\Program Files( \(x86\))?\\(WindowsApps|ModifiableWindowsApps|Windows [^\\]+|WindowsPowerShell|Internet Explorer|Microsoft Intune Management Extension)(\\|$)',
+             '^[A-Za-z]:\\Program Files( \(x86\))?\\Common Files(\\(Microsoft Shared|System|Services)(\\.*)?)?$',
+             '^[A-Za-z]:\\(pagefile|hiberfil|swapfile|bootmgr|bootnxt)', '(^|\\)\.\.?(\\|$)|[. ](\\|$)|~\d'
+    if ($Path -notmatch '^[A-Za-z]:\\[^*?:"<>|]+$' -or ($Guard | Where-Object { $Path -match $_ })) { throw 'That is too close to Windows itself to delete safely. Give the full path of one folder or file, with no * or ?, such as C:\ProgramData\App.' }
+    $Path
+}
+
+function Get-Block($Text, $What) {    # your own lines, once they are known to be sound
+    $Errors = $null
+    $Ast = [Management.Automation.Language.Parser]::ParseInput("$Text", [ref]$null, [ref]$Errors)
+    if ($Errors) { throw "$What, line $($Errors[0].Extent.StartLineNumber): $($Errors[0].Message)" }
+    if (-not $Ast.EndBlock.Statements.Count) { throw "$What has no lines in it that do anything." }
+    if ($Ast.ParamBlock) { throw "$What cannot start with param()." }
+    if ($Ast.Find({ $args[0] -is [Management.Automation.Language.ExitStatementAst] }, $true)) { throw "$What must not use exit, because that would stop the whole script. Studio gives Intune the exit code." }
+    "{`n        " + ("$Text".Trim() -replace '\r?\n', "`n") + "`n    }"    # not moved in line, because that would change text that goes over several lines
+}
+
+function Get-ItemAbout($Item) {    # one line about it. Never the data of a registry value, because that can be private
+    switch ($Item.Is) {
+        'Registry' { $Name = Get-ItemName $Item; $Want = Get-ItemWant $Item; if ($Want -eq 'Key') { "$(Get-ItemKey $Item) and everything in it is gone" } else { "$(if ($Name) { $Name } else { '(default)' }) in $(Get-ItemKey $Item) $(if ($Want -eq 'Value') { 'is gone' } else { 'is set' })" } }
+        'App'      { "$("$($Item.AppName)".Trim())$(if ("$($Item.Branch)".Trim()) { " $("$($Item.Branch)".Trim())" }) is not installed" }
+        'File'     { if ("$($Item.Days)".Trim()) { "$("$($Item.Path)".Trim()) has no files older than $("$($Item.Days)".Trim()) days" } else { "$("$($Item.Path)".Trim()) is gone" } }
+        default    { "$($Item.About)".Trim() }
+    }
+}
+
+function Assert-Key($Key) {    # a whole key may only go if it belongs to one app or one policy. Throws if it is too close to Windows
+    $No = 'That key is too close to Windows itself to remove it all. Give the key of one app, such as HKCU\Software\App, or pick Remove a value.'
+    if ($Key -notmatch '^HK(LM|CU)\\SOFTWARE\\(WOW6432Node\\)?(?<In>.+)$') { throw 'Studio only removes whole keys under HKLM\SOFTWARE or HKCU\Software. Anywhere else, pick Remove a value.' }
+    $Guard = '^(WOW6432Node|Microsoft|Classes|Policies|Clients|RegisteredApplications|ODBC|Windows|MERO-Deploy)$', '^MERO-Deploy\\', '^Microsoft\\[^\\]+$',
+             '^Microsoft\\(Windows|Windows NT)\\(?!CurrentVersion\\(Uninstall|App Paths)\\[^\\]+$)',
+             '^Microsoft\\(Cryptography|SystemCertificates|EnterpriseCertificates|Enrollments|EnterpriseResourceManager|Provisioning|PolicyManager|IntuneManagementExtension|Windows Defender|Windows Advanced Threat Protection|Microsoft Antimalware|Ole|Rpc|COM3|WBEM|\.NETFramework|NET Framework Setup|PowerShell|SecurityManager)\\',
+             '^Policies\\Microsoft(\\(Windows|Windows NT|Windows Defender|WindowsFirewall|SystemCertificates|Cryptography))?$',
+             '^Classes\\([^\\]+$|(\.exe|exefile|batfile|cmdfile|comfile|lnkfile|mscfile|regfile|Directory|Folder|Drive|AllFilesystemObjects|Local Settings)\\)'
+    $In = $Matches.In
+    if ($Guard | Where-Object { $In -match $_ }) { throw $No }
+}
+
+function Get-ItemFound($Item) {    # what detection says when it is not right yet
+    switch ($Item.Is) {
+        'Registry' {
+            $Name = "$(if (Get-ItemName $Item) { Get-ItemName $Item } else { '(default)' }) in $(Get-ItemKey $Item)"
+            switch (Get-ItemWant $Item) { 'Key' { "the key $(Get-ItemKey $Item) is still there" } 'Value' { "the value $Name is still there" } default { "the value $Name is missing or different" } }
+        }
+        'App'      { (Get-ItemAbout $Item) -replace ' is not installed$', ' is still installed' }
+        'File'     { if ("$($Item.Days)".Trim()) { (Get-ItemAbout $Item) -replace ' has no files older than ', ' still has files older than ' } else { (Get-ItemAbout $Item) -replace ' is gone$', ' is still there' } }
+        default    { "this is not true yet: $(Get-ItemAbout $Item)" }
+    }
+}
+
+function Get-ItemData($Item) {    # a registry value as PowerShell code, and the kind Windows calls it
+    $Data = "$($Item.Data)".Trim()
+    if ($Item.Type -match '^(Text|String)') { return @((Quote $Data), $(if ($Item.Type -like '*%*') { 'ExpandString' } else { 'String' })) }
+    $Big = $Item.Type -match '^(Big|QWORD)'
+    $Num = [uint64]0
+    $Is  = if ($Data -match '^0x[0-9a-f]{1,16}$') { try { $Num = [Convert]::ToUInt64($Data.Substring(2), 16); $true } catch { $false } } else { $Data -match '^\d{1,20}$' -and [uint64]::TryParse($Data, [ref]$Num) }
+    if (-not $Is -or (-not $Big -and $Num -gt [uint32]::MaxValue)) { throw "'$Data' is not a number that fits. Type a whole number, such as 1 or 0x1F, or pick String." }
+    if ($Big) { return @("[long]'$([BitConverter]::ToInt64([BitConverter]::GetBytes($Num), 0))'", 'QWord') }
+    @("$([BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$Num), 0))", 'DWord')    # Windows gives a big DWORD back as a minus number, so it is kept that way
+}
+
+function Get-ItemCode($Item) {    # the line in the scripts. Throws, in plain words, if something in it is not right
+    foreach ($Name in $Item.Keys) { if ($Name -notin 'Test', 'Fix' -and "$($Item[$Name])" -match '[\x00-\x1F]') { throw "There is a line break or another hidden character in '$Name'. Type it again by hand." } }
+    $Line = "@{ Is = '$($Item.Is)'; About = $(Quote (Get-ItemAbout $Item)); Found = $(Quote (Get-ItemFound $Item)); "
+    switch ($Item.Is) {
+        'Registry' {
+            $Key = Get-ItemKey $Item
+            if (-not $Key) { throw 'Paste the registry key first.' }
+            if ($Key -match '^(HKCR|HKEY_CLASSES_ROOT)\b') { throw 'Use the full path for that one: HKLM\SOFTWARE\Classes for everyone, or HKCU\Software\Classes for the signed-in user.' }
+            if ($Key -match '^(HKU|HKEY_USERS)\b') { throw 'Use HKEY_CURRENT_USER instead of HKEY_USERS. The script then runs as each person who signs in.' }
+            if ($Key -notmatch '^(HKLM\\[^\\]+\\[^\\]|HKCU\\[^\\])' -or $Key -match '["*]|\\\\') { throw 'That is not a full registry key. It should look like Computer\HKEY_CURRENT_USER\Software\App.' }
+            if ($Key -match '^HKLM\\(SAM|SECURITY)\\') { throw 'Windows keeps accounts and passwords in that key, so Studio will not change it.' }
+            $Want = Get-ItemWant $Item
+            if ($Want -eq 'Key') { Assert-Key $Key; return "$($Line)Key = $(Quote $Key); Whole = `$true }" }
+            if (-not "$($Item.Name)".Trim() -or "$($Item.Name)" -match '"') { throw 'Type the value name. For the one called (Default), type (default). To remove everything, pick Remove a whole key.' }
+            if ($Want -eq 'Value') { $Line += "Key = $(Quote $Key); Name = $(Quote (Get-ItemName $Item)); Gone = `$true }" }
+            else { $Data = Get-ItemData $Item; $Line += "Key = $(Quote $Key); Name = $(Quote (Get-ItemName $Item)); Type = '$($Data[1])'; Data = $($Data[0]) }" }
+        }
+        'App' {
+            if (("$($Item.AppName)" -replace '\W').Length -lt 3) { throw 'Type the app name as shown in Add or Remove Programs, at least 3 letters, so it cannot match the wrong app.' }
+            Assert-Setting @{ AppName = $Item.AppName; Branch = $Item.Branch }
+            if (Get-ScriptWord $Item.UninstallArgs) { throw 'The silent switch looks like it holds a password or key. Anyone with the script could read it, so leave it out.' }
+            $Line += "App = $(Quote $Item.AppName); Branch = $(Quote $Item.Branch); Switch = $(Quote $Item.UninstallArgs); Close = $(Join-Quote (Split-List $Item.CloseApps)); Wait = $(if ($Item.IfOpen -eq 'Close it') { '$false' } else { '$true' }); Stop = $(Join-Quote (Split-List $Item.Services)) }"
+        }
+        'File' {
+            $Days = "$($Item.Days)".Trim()
+            if ($Days -and ($Days -notmatch '^\d{1,4}$' -or [int]$Days -lt 1)) { throw 'The number of days must be a whole number, 1 or more. Leave it blank to delete all of it.' }
+            $Line += "Path = $(Quote (Get-ItemPath $Item)); Days = $([int]$Days) }"
+        }
+        'Own' {
+            if (-not "$($Item.About)".Trim()) { throw 'Say in a few words what it does. It shows in Intune.' }
+            $Line += "`n    Test = $(Get-Block $Item.Test 'The check')`n    Fix = $(Get-Block $Item.Fix 'The fix') }"
+        }
+        default { throw "This Studio does not know '$($Item.Is)'. It may have been made with a newer one." }
+    }
+    $Line
+}
+
+function Get-ScriptWord($Text) { if ((Hide-Secret "$Text") -cne "$Text") { $true } }    # true if it looks like it holds a password or key
+
+# The parts the scripts are put together from. Only the ones the list needs go in
+$TaskPart = @{
+    'Head' = @'
+<#
+    Company:   MERO Corporation
+    Author:    MERO Endpoint
+    Date:      @@TODAY@@
+    About:     @@NAME@@ - @@WHAT@@
+    Intune:    @@INTUNE@@
+#>
+'@
+    'Bit' = @'
+if ($env:PROCESSOR_ARCHITEW6432) {     # relaunch in 64-bit PowerShell, or it would look in the wrong part of the registry
+    & "$env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
+    exit $LASTEXITCODE
+}
+$ErrorActionPreference = 'Stop'
+'@
+    'Reg' = @'
+function Get-Root($One) { if ($One.Key -like 'HKCU\*') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine } }
+function Open-Reg($One, [switch]$Write) {    # not the HKLM: drive, because that takes a / in a name for another key
+    $Root = Get-Root $One
+    $Rest = $One.Key.Substring(5)
+    if ($Write) { $Root.CreateSubKey($Rest) } else { $Root.OpenSubKey($Rest) }
+}
+function Get-Reg($One) {               # the value as it is now, or nothing
+    $Key = Open-Reg $One
+    if (-not $Key) { return }
+    try { if ($One.Name -in $Key.GetValueNames()) { @{ Type = "$($Key.GetValueKind($One.Name))"; Data = $Key.GetValue($One.Name, $null, 'DoNotExpandEnvironmentNames') } } } finally { $Key.Close() }
+}
+'@
+    'TestReg' = @'
+function Test-Registry($One) {
+    if ($One.Whole) { $Key = Open-Reg $One; if ($Key) { $Key.Close() }; return -not $Key }
+    $Now = Get-Reg $One
+    if ($One.Gone) { return -not $Now }
+    [bool]$Now -and $Now.Type -eq $One.Type -and "$($Now.Data)" -ceq "$($One.Data)"
+}
+'@
+    'FixReg' = @'
+function Save-Old($One) {              # what was there before, for Undo.ps1. Only the first time, so it is never the value set here
+    $Id   = "$($One.Key)\$($One.Name)"
+    $Safe = Open-Reg @{ Key = $Undo } -Write
+    try {
+        if ($Id -in $Safe.GetValueNames()) { return }
+        $Was = Get-Reg $One
+        if ($Was.Type -eq 'Unknown') { throw "no copy can be kept of $Id, so nothing was removed" }
+        $Safe.SetValue($Id, (ConvertTo-Json @{ Key = $One.Key; Name = $One.Name; Had = [bool]$Was; Type = $Was.Type; Data = $Was.Data } -Compress))
+    } finally { $Safe.Close() }
+}
+function Save-Key($At) {               # the same for a whole key, with the keys inside it
+    $Key = Open-Reg @{ Key = $At }
+    if (-not $Key) { return }
+    try { $Names = @($Key.GetValueNames()); $Subs = @($Key.GetSubKeyNames()) } finally { $Key.Close() }
+    if (-not $Names.Count) { $Names = @('') }    # an empty key, so Undo.ps1 makes it again
+    foreach ($Name in $Names) { Save-Old @{ Key = $At; Name = $Name } }
+    foreach ($Sub in $Subs) { Save-Key "$At\$Sub" }
+}
+function Repair-Registry($One) {
+    if ($ReportOnly) { return "Would $(if ($One.Whole) { "delete $($One.Key) and everything in it" } else { "fix: $($One.About)" })" }
+    if ($One.Whole) {
+        if ($Undo) { Save-Key $One.Key }
+        (Get-Root $One).DeleteSubKeyTree($One.Key.Substring(5), $false)
+        return "Deleted $($One.Key)"
+    }
+    if ($Undo) { Save-Old $One }
+    $Key = Open-Reg $One -Write
+    try { if ($One.Gone) { $Key.DeleteValue($One.Name, $false) } else { $Key.SetValue($One.Name, $One.Data, $One.Type) } } finally { $Key.Close() }
+    "Changed: $($One.About)"
+}
+'@
+    'App' = @'
+function Get-App($One) {
+    Get-ItemProperty @@WHERE@@ -ErrorAction SilentlyContinue | Where-Object { Test-AppName $_ $One.App $One.Branch }
+}
+function Test-App($One) { -not (Get-App $One) }
+'@
+    'FixApp' = @'
+function Repair-App($One) {
+    $Open = if ($One.Close -join '') { Get-Process $One.Close -ErrorAction SilentlyContinue }
+    if ($Open -and $One.Wait) { return "$($One.App) is open, so it will try again next time" }
+    if (-not $ReportOnly) {
+        if ($One.Stop -join '') { Stop-Service $One.Stop -Force -ErrorAction SilentlyContinue }
+        if ($Open) { $Open | Stop-Process -Force -ErrorAction SilentlyContinue }
+    }
+    $Go = @(Get-App $One)
+    foreach ($App in $Go) {
+        if (-not (Test-Path -LiteralPath $App.PSPath)) { continue }    # already went with the one before it
+        if (($App.WindowsInstaller -eq 1 -or $App.UninstallString -match 'msiexec') -and "$($App.PSChildName) $($App.UninstallString)" -match '(\{[0-9A-F-]{36}\})') { $Exe = 'msiexec.exe'; $Opt = "/x $($Matches[1]) /qn /norestart" }
+        else {
+            $Quiet = $App.QuietUninstallString
+            $Line  = if ($Quiet) { $Quiet } else { $App.UninstallString }
+            if ($Line -notmatch '^"([^"]+)"\s*(.*)$' -and $Line -notmatch '^(.+?\.exe)\s*(.*)$') { "Cannot read the uninstall command of $($App.DisplayName)"; continue }
+            $Exe = $Matches[1]; $Opt = $Matches[2]
+            if (-not $Quiet) {
+                if (-not $One.Switch) { "No silent switch for $($App.DisplayName)"; continue }
+                $Opt = "$Opt $($One.Switch)".Trim()
+            }
+            @@OPENCHECK@@
+        }
+        if ($ReportOnly) { "Would run: $Exe $(Hide-Value $Opt)"; continue }
+        $More = if ($Opt) { @{ ArgumentList = $Opt } } else { @{} }
+        $Run  = Start-Process $Exe @More -PassThru -WindowStyle Hidden
+        $null = $Run.Handle            # or the exit code cannot be read later
+        if (-not $Run.WaitForExit(1200000)) { "$($App.DisplayName) was not finished after 20 minutes, so it may be waiting for a click"; return }
+        "$($App.DisplayName) $($App.DisplayVersion): exit code $($Run.ExitCode)"
+    }
+    $Waited = 0                        # some uninstallers carry on in the background
+    while (-not $ReportOnly -and $Waited -lt 60 -and (Get-App $One)) { Start-Sleep 2; $Waited += 2 }
+}
+'@
+    'OpenCheck' = 'if (Test-Open $Exe $Opt) { "Left $($App.DisplayName) alone, because ordinary users may be able to change $Exe or a folder above it, it runs another file, or it could not be checked"; continue }'
+    'File' = @'
+function Get-Full($One) { if ($One.Path -like 'AppData\*') { "$env:USERPROFILE\$($One.Path)" } else { $One.Path } }
+function Test-Age($File, $Days) {      # true if it is that old, going by when it was changed or put here, whichever is later
+    $Limit = (Get-Date).AddDays(-$Days)
+    [IO.File]::GetLastWriteTime($File) -lt $Limit -and [IO.File]::GetCreationTime($File) -lt $Limit
+}
+function Get-OldFile($Dir, $Days) {    # never goes through a link
+    foreach ($One in [IO.Directory]::GetFileSystemEntries($Dir)) {
+        $Is = "$([IO.File]::GetAttributes($One))"
+        if ($Is -match 'ReparsePoint') { continue }
+        if ($Is -match 'Directory') { Get-OldFile $One $Days } elseif (Test-Age $One $Days) { $One }
+    }
+}
+function Test-File($One) {
+    $Path = Get-Full $One
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    if (-not $One.Days) { return $false }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return -not (Test-Age $Path $One.Days) }
+    if ("$([IO.File]::GetAttributes($Path))" -match 'ReparsePoint') { throw 'it is a link to somewhere else' }
+    -not @(Get-OldFile $Path $One.Days).Count
+}
+'@
+    'FixFile' = @'
+@@SAFE@@
+
+function Clear-OldFile($Dir, $Days) {  # deletes the old files and keeps the folders. Each folder is held while it is looked at, so it cannot be swapped for a link
+    $Pin = $null
+    try {
+        if ("$([IO.File]::GetAttributes($Dir))" -match 'ReparsePoint') { return }
+        $Pin = Set-Pin $Dir
+        if (-not $Pin -or "$([IO.File]::GetAttributes($Dir))" -match 'ReparsePoint') { return }
+        foreach ($One in [IO.Directory]::GetFileSystemEntries($Dir)) {
+            if ($One -eq $Pin.Name) { continue }
+            try {
+                $Is = "$([IO.File]::GetAttributes($One))"
+                if ($Is -match 'ReparsePoint') { continue }
+                if ($Is -match 'Directory') { Clear-OldFile $One $Days; continue }
+                if (-not (Test-Age $One $Days)) { continue }
+                if ($Is -match 'ReadOnly') { [IO.File]::SetAttributes($One, 'Normal') }
+                [IO.File]::Delete($One)
+            } catch { }                # in use, so it is left for the next run
+        }
+    } catch { } finally { if ($Pin) { $Pin.Dispose() } }
+}
+function Repair-File($One) {
+    $Path = Get-Full $One
+    $Leaf = Test-Path -LiteralPath $Path -PathType Leaf
+    if ($ReportOnly) { return $(if ($One.Days -and -not $Leaf) { "Would delete $(@(Get-OldFile $Path $One.Days).Count) files in $Path" } else { "Would delete $Path" }) }
+    @@DELETE@@
+}
+'@
+    'DeleteSystem' = @'
+if ($Path -match '^[A-Za-z]:\\Users\\Public\\Desktop\\') { [IO.File]::Delete($Path); return "Deleted $Path" }
+    if (-not $One.Days -or $Leaf) { return "$(Remove-Folder $Path 6>&1)" }
+    $Pin = Set-Pin (Split-Path $Path)
+    try {
+        if (-not $Pin -or (Test-Open $Path -Above)) { return "$Path was left alone, because ordinary users can change a folder above it, or it could not be checked" }
+        Clear-OldFile $Path $One.Days
+    } finally { if ($Pin) { $Pin.Dispose() } }
+    "Cleared old files in $Path"
+'@
+    'DeleteUser' = @'
+if ($One.Days -and -not $Leaf) { Clear-OldFile $Path $One.Days; return "Cleared old files in $Path" }
+    if ($Leaf) { [IO.File]::SetAttributes($Path, 'Normal'); [IO.File]::Delete($Path) } else { Clear-Folder $Path }
+    "Deleted $Path"
+'@
+    'Own' = 'function Test-Own($One) { $ErrorActionPreference = ''SilentlyContinue''; [bool](& $One.Test | Select-Object -Last 1) }'
+    'FixOwn' = 'function Repair-Own($One) { if ($ReportOnly) { "Would fix: $($One.About)" } else { $ErrorActionPreference = ''Continue''; & $One.Fix | Out-Null; "Ran the fix for: $($One.About)" } }'
+    'Wrong' = @'
+function Get-Wrong {                   # everything on the list that is not as it should be
+    foreach ($One in $Items) {
+        $Good = $false; $One.Why = ''
+        try { $Good = & "Test-$($One.Is)" $One } catch { $One.Why = " (could not be checked: $_)" }
+        if (-not $Good) { $One }
+    }
+}
+function Get-Said($One) { if ($One.Why) { "$($One.About)$($One.Why)" } else { $One.Found } }
+function Get-Short($Text) { if ($Text.Length -gt 2000) { $Text.Substring(0, 1997) + '...' } else { $Text } }    # Intune shows about 2,000 characters
+'@
+    'Detect' = @'
+$Wrong = @(Get-Wrong)
+if (-not $Wrong) { Write-Output 'Compliant'; exit 0 }
+Write-Output (Get-Short "Not compliant: $(($Wrong | ForEach-Object { Get-Said $_ }) -join '. ')")
+exit 1                                 # 1 is what makes Intune run the remediation script
+'@
+    'Fix' = @'
+function Write-Log($Text) {
+    try {
+        $Dir = @@LOGDIR@@
+        [void][IO.Directory]::CreateDirectory($Dir)
+        $File = "$Dir\@@ID@@.log"
+        if ([IO.File]::Exists($File) -and (New-Object IO.FileInfo $File).Length -gt 1MB) { [IO.File]::Delete($File) }
+        [IO.File]::AppendAllText($File, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $Text`r`n")
+    } catch { }                        # no log is not a reason to stop
+    Write-Output (Get-Short $Text)
+}
+
+$Wrong = @(Get-Wrong)
+if (-not $Wrong) { Write-Log 'Compliant'; exit 0 }
+$Said = @(foreach ($One in $Wrong) {
+    if ($One.Why) { "Left alone: $($One.About)$($One.Why)"; continue }
+    try { & "Repair-$($One.Is)" $One } catch { "$($One.About): $_" }
+}) -join '. '
+if ($ReportOnly) { Write-Log "REPORT ONLY, nothing was changed. $Said"; exit 0 }
+
+$Left = @(Get-Wrong)                   # look again, and only say it worked if it did
+if ($Left) { Write-Log "Still not compliant: $(($Left | ForEach-Object { Get-Said $_ }) -join '. '). $Said"; exit 1 }
+Write-Log "Fixed. $Said"
+exit 0
+'@
+    'Undo' = @'
+# Puts back the registry values that were there before, on each PC. Take the assignment off first, or they will only be changed again
+$Undo = @@UNDO@@
+$Key  = Open-Reg @{ Key = $Undo } -Write
+$Num  = 0
+$Bad  = @()
+foreach ($File in Get-ChildItem "$(@@COPY@@)-*.reg" -ErrorAction SilentlyContinue) {    # whole keys the short script kept
+    $Run = Start-Process reg.exe "import `"$($File.FullName)`" /reg:64" -Wait -PassThru -WindowStyle Hidden
+    if ($Run.ExitCode) { $Bad += $File.Name } else { Remove-Item -LiteralPath $File.FullName -Force; $Num++ }
+}
+foreach ($Id in $Key.GetValueNames()) {
+    try {
+        $Was = $Key.GetValue($Id) | ConvertFrom-Json
+        $At  = Open-Reg $Was -Write
+        try {
+            if (-not $Was.Had) { $At.DeleteValue($Was.Name, $false) }
+            else {
+                switch ($Was.Type) {
+                    'DWord'       { $At.SetValue($Was.Name, [int]$Was.Data, 'DWord') }
+                    'QWord'       { $At.SetValue($Was.Name, [long]$Was.Data, 'QWord') }
+                    'MultiString' { $At.SetValue($Was.Name, [string[]]@($Was.Data), 'MultiString') }
+                    'None'        { $At.SetValue($Was.Name, [byte[]]@($Was.Data), 'None') }
+                    'Binary'      { $At.SetValue($Was.Name, [byte[]]@($Was.Data), 'Binary') }
+                    'String'      { $At.SetValue($Was.Name, [string]$Was.Data, 'String') }
+                    'ExpandString' { $At.SetValue($Was.Name, [string]$Was.Data, 'ExpandString') }
+                    default       { throw "Undo does not know the kind of value $_" }
+                }
+            }
+        } finally { $At.Close() }
+        $Key.DeleteValue($Id)
+        $Num++
+    } catch { $Bad += "$Id ($_)" }
+}
+$Key.Close()
+Write-Output "Put back $Num registry items$(if ($Bad) { ". Could not put back: $($Bad -join ', ')" })"
+exit [int][bool]$Bad
+'@
+    'Guide' = @'
+@@NAME@@
+
+Intune: Devices > Scripts and remediations > @@MENU@@
+@@STEPS@@
+'@
+}
+
+function Get-TaskList {    # the list as it stands in both scripts
+    "# ---- What should be true (change this in Studio, or change it the same way in every script) ----`n`$Items = @(`n" + ((@($Task.Items) | ForEach-Object { "    $(Get-ItemCode $_)" }) -join "`n") + "`n)"
+}
+
+function Test-Short($Kind) {    # can this one be a short script? One to three registry items, and nothing that needs the longer one
+    if ($LongScripts -or $Task.Kind -eq 'Platform' -or $Task.Items.Count -gt 3) { return $false }
+    $Keys = 0
+    foreach ($Item in $Task.Items) {
+        if ($Item.Is -ne 'Registry') { return $false }
+        $Want = Get-ItemWant $Item
+        if ($Want -eq 'Key') { $Keys++; if ((Get-ItemKey $Item) -match '/') { return $false } }    # Test-Path takes a / for another key
+        if ($Want -eq 'Set' -and $Item.Type -like '*%*') { return $false }
+    }
+    $Kind -eq 'Detect' -or $Task.DetectOnly -or -not $Task.Undo -or $Keys -eq $Task.Items.Count    # the old value of a single value is kept by the longer one
+}
+
+function Get-ShortText($Kind) {    # the same job in as few lines as it takes
+    $Check = "`$Bad = @()"; $Fix = ''; $Num = 0
+    foreach ($Item in $Task.Items) {
+        $Num++
+        [void](Get-ItemCode $Item)
+        $Path  = Get-ItemKey $Item
+        $Drive = Quote ($Path -replace '^(HK..)', '$1:')
+        $Full  = Quote ($Path -replace '^HKLM', 'HKEY_LOCAL_MACHINE' -replace '^HKCU', 'HKEY_CURRENT_USER')
+        $Name  = Quote (Get-ItemName $Item)
+        $Add   = "{ `$Bad += $(Quote (Get-ItemFound $Item)) }"
+        switch (Get-ItemWant $Item) {
+            'Key' {
+                $Check += "`nif (Test-Path -LiteralPath $Drive) $Add"
+                $Esc    = $Path -replace '([`$\u201c\u201d\u201e])', '`$1'
+                $Save   = if ($Task.Undo) { '        if (-not (Test-Path -LiteralPath "$Copy-{1}.reg")) {{    # keep a copy first, for Undo.ps1
+            $null = New-Item (Split-Path $Copy) -ItemType Directory -Force
+            $Run  = Start-Process reg.exe "export `"{0}`" `"$Copy-{1}.reg`" /y /reg:64" -Wait -PassThru -WindowStyle Hidden
+            if ($Run.ExitCode) {{ throw "no copy could be made, so nothing was removed" }}
+        }}
+' -f $Esc, $Num }
+                $Fix   += "    if (Test-Path -LiteralPath $Drive) {`n$Save        Remove-Item -LiteralPath $Drive -Recurse -Force`n    }`n"
+            }
+            'Value' {
+                $Check += "`nif (`$null -ne [Microsoft.Win32.Registry]::GetValue($Full, $Name, `$null)) $Add"
+                $Fix   += "    `$Key = [Microsoft.Win32.Registry]::$(if ($Path -like 'HKCU*') { 'CurrentUser' } else { 'LocalMachine' }).OpenSubKey($(Quote $Path.Substring(5)), `$true)`n    if (`$Key) { `$Key.DeleteValue($Name, `$false); `$Key.Close() }`n"
+            }
+            default {
+                $Data, $Type = Get-ItemData $Item
+                $Is     = @{ DWord = 'int'; QWord = 'long'; String = 'string' }[$Type]
+                $Check += "`n`$Now = [Microsoft.Win32.Registry]::GetValue($Full, $Name, `$null)`nif (`$Now -isnot [$Is] -or `$Now -cne $Data) $Add"
+                $Fix   += "    [Microsoft.Win32.Registry]::SetValue($Full, $Name, $Data, '$Type')`n"
+            }
+        }
+    }
+    $Start = if ($Task.Items | Where-Object { (Get-ItemKey $_) -match '^HKLM\\SOFTWARE(\\|$)' }) { $TaskPart.Bit } else { "`$ErrorActionPreference = 'Stop'" }
+    if ($Kind -eq 'Detect') { return "$Start`n`n$Check`n`nif (`$Bad) { Write-Output `"Not compliant: `$(`$Bad -join '. ')`"; exit 1 }`nWrite-Output 'Compliant'`nexit 0" }
+    $Copy = if ($Fix -match '\$Copy') { "`$Copy = $(Get-CopyPath)    # Undo.ps1 puts these back`n" }
+    "$Start`n$Copy`n# The fix`ntry {`n$Fix}`ncatch { Write-Output `"Not fixed: `$_`"; exit 1 }`n`n# Look again`n$Check`n`nif (`$Bad) { Write-Output `"Still not compliant: `$(`$Bad -join '. ')`"; exit 1 }`nWrite-Output 'Fixed'`nexit 0"
+}
+function Get-CopyPath { "`"$(if ($Task.Side -eq 'User') { '$env:LOCALAPPDATA\MERO' } else { '$env:ProgramFiles\MERO-Deploy' })\Undo\$($Task.Id)`"" }    # as System, where only administrators can write
+
+function Get-TaskText($Kind) {    # one finished script: Detect, Remediate, Platform or Undo
+    $Side  = $Task.Side
+    $Has   = @($Task.Items | ForEach-Object { $_.Is } | Sort-Object -Unique)
+    $Fixes = $Kind -ne 'Detect'
+    $Undo  = "$(if ($Side -eq 'User') { 'HKCU' } else { 'HKLM' })\SOFTWARE\MERO-Deploy\Undo\$($Task.Id)"
+    $What  = @{ Detect = 'finds PCs that need it'; Remediate = 'fixes them'; Platform = 'fixes what is not right'; Undo = 'puts the old registry values back' }[$Kind]
+    $Who   = "Logged-on credentials: $(if ($Side -eq 'User') { 'Yes' } else { 'No' }). 64-bit PowerShell: Yes"
+    $Where = @{ Detect = 'Remediations, detection script'; Remediate = 'Remediations, remediation script'; Platform = 'Platform scripts'; Undo = 'Platform scripts, only if you need to go back' }[$Kind]
+    $Part  = @((Fill $TaskPart.Head @{ '@@TODAY@@' = Get-Date -Format 'dd\/MM\/yyyy'; '@@NAME@@' = (Plain $Task.Name); '@@WHAT@@' = $What; '@@INTUNE@@' = "$Where. $Who" }))
+    if ($Kind -in 'Detect', 'Remediate' -and (Test-Short $Kind)) { return (Set-TaskEnd ($Part[0] + "`n`n" + (Get-ShortText $Kind))) }
+    if ($Kind -eq 'Undo') { return (Set-TaskEnd (($Part + $TaskPart.Bit + $TaskPart.Reg + (Fill $TaskPart.Undo @{ '@@UNDO@@' = Quote $Undo; '@@COPY@@' = Get-CopyPath })) -join "`n`n")) }
+    if ($Kind -eq 'Remediate') { $Part += "`$ReportOnly = `$false  # `$true = only say what it would do, and change nothing" }
+    if ($Kind -eq 'Platform')  { $Part += '$ReportOnly = $false  # $true = only write what it would do in the log' }
+    if ($Fixes -and 'Registry' -in $Has) { $Part += "`$Undo = $(Quote $(if ($Task.Undo) { $Undo }))  # where the old values are kept for Undo.ps1 ('' = not kept)" }
+    $Part += (Get-TaskList), $TaskPart.Bit
+    if ('Registry' -in $Has) { $Part += $TaskPart.Reg, $TaskPart.TestReg; if ($Fixes) { $Part += $TaskPart.FixReg } }
+    if ('App' -in $Has) {
+        $Keys  = if ($Side -eq 'User') { "'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'" } else { "'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'" }
+        $Part += $Shared['Test-AppName'], (Fill $TaskPart.App @{ '@@WHERE@@' = $Keys })
+        if ($Fixes) { $Part += $Shared['Hide-Value'], (Fill $TaskPart.FixApp @{ '@@OPENCHECK@@' = $(if ($Side -eq 'User') { '' } else { $TaskPart.OpenCheck }) }) }    # as the user, it can only do what they could do themselves
+    }
+    if ('File' -in $Has) {
+        $Part += $TaskPart.File
+        if ($Fixes) {
+            $Safe  = @($Shared['Set-Pin'], $Shared['Clear-Folder'])
+            if ($Side -ne 'User') { $Safe += "`$Private = `"`$env:ProgramFiles\MERO-Deploy`"    # only administrators can write here", $Shared['Remove-Folder'] }
+            $Part += Fill $TaskPart.FixFile @{ '@@SAFE@@' = $Safe -join "`n`n"; '@@DELETE@@' = $(if ($Side -eq 'User') { $TaskPart.DeleteUser } else { $TaskPart.DeleteSystem }) }
+        }
+    }
+    if ($Fixes -and $Side -ne 'User' -and ('File' -in $Has -or 'App' -in $Has)) { $Part += $Shared['Test-Open'] }
+    if ('Own' -in $Has) { $Part += $TaskPart.Own; if ($Fixes) { $Part += $TaskPart.FixOwn } }
+    $Part += $TaskPart.Wrong
+    $Part += if ($Fixes) { Fill $TaskPart.Fix @{ '@@ID@@' = $Task.Id; '@@LOGDIR@@' = $(if ($Side -eq 'User') { '"$env:LOCALAPPDATA\MERO\Logs"' } else { '"$env:windir\Logs\Software"' }) } } else { $TaskPart.Detect }
+    Set-TaskEnd ($Part -join "`n`n")
+}
+
+function Set-TaskEnd($Text) {    # your name in the header, Windows line ends, and stops here if there is a mistake in it
+    $Text = Set-Developer $Text $Task.Developer
+    [void](Get-ScriptLine $Text)
+    ($Text.Trim() -replace '\r?\n', "`r`n") + "`r`n"
+}
+
+function Get-TaskGuide {
+    $Who  = if ($Task.Side -eq 'User') { 'Yes' } else { 'No' }
+    $Look = $Task.Kind -ne 'Platform' -and $Task.DetectOnly
+    $Back = if ($Task.Undo -and -not $Look -and @($Task.Items | Where-Object { $_.Is -eq 'Registry' })) { "`nTo go back`n  Take the assignment off first. Then add Undo.ps1 under Platform scripts for the same group, with the same settings.`n  It puts back the registry values each PC had before. It cannot bring back apps or files." }
+    if ($Task.Kind -eq 'Platform') {
+        $Menu  = 'Platform scripts > Add > Windows 10 and later'
+        $Steps = "  Script location:                                    Platform-Script.ps1`n  Run this script using the logged on credentials:    $Who`n  Enforce script signature check:                     No (Yes if you sign your scripts)`n  Run script in 64 bit PowerShell Host:               Yes`n`n" +
+                 "It makes the changes as soon as it is assigned, so start with a small pilot group.`nIt runs once on each PC. It runs again only if you change it, or up to three more times if it fails.`nIntune does not show what it says. Read the log on the PC: $(if ($Task.Side -eq 'User') { '%LOCALAPPDATA%\MERO\Logs' } else { 'C:\Windows\Logs\Software' })\$($Task.Id).log"
+    }
+    else {
+        $Menu  = 'Create'
+        $Steps = "  Detection script file:                          Detect.ps1`n  Remediation script file:                        $(if ($Look) { 'Leave empty' } else { 'Remediate.ps1' })`n  Run this script using the logged-on credentials: $Who`n  Enforce script signature check:                 No (Yes if you sign your scripts)`n  Run script in 64-bit PowerShell:                Yes`n  Schedule:                                       Daily is a good start`n`n" +
+                 $(if ($Look) { "It only looks. It changes nothing.`n`n1. Assign it to a small pilot group.`n2. In Intune, open it, then Device status. PCs with the problem show as With issues.`n3. To fix them, pick Detect and remediate in Studio, then add Remediate.ps1 to the same remediation in Intune." }
+                   else { "It makes the changes as soon as it is assigned.`n`n1. Assign it to a small pilot group.`n2. In Intune, open it, then Device status, to see what it did.`n3. Then widen the group." }) + "`n`nRemediations need Windows Enterprise E3 or E5, or a Microsoft 365 plan that includes one of them."
+    }
+    ((Fill $TaskPart.Guide @{ '@@NAME@@' = Plain $Task.Name; '@@MENU@@' = $Menu; '@@STEPS@@' = "$Steps$(if ($Back) { "`n$Back" })" }).Trim() -replace '\r?\n', "`r`n") + "`r`n"
+}
+
+function New-Task($Name, $Kind, $In, $Developer, [switch]$DetectOnly) {    # a new empty job in its own folder
+    $Name = Plain "$Name".Trim()
+    $Leaf = ($Name -replace '[\\/:*?"<>|]' -replace '\s+', ' ').Trim('. ')
+    if (($Name -replace '\W').Length -lt 3) { throw 'Give it a name of at least 3 letters, such as Turn off TLS 1.0.' }
+    if ($Leaf.Length -gt 80) { throw 'That name is too long. Keep it under 80 letters.' }
+    $Dir = Join-Path $In $Leaf
+    if (Test-Path -LiteralPath $Dir) { throw "There is already a folder called '$Leaf' there. Open it, or pick another name." }
+    [void](New-Item $Dir -ItemType Directory -ErrorAction Stop)
+    $script:Task = @{ Made = $true; Folder = $Dir; Name = $Name; Id = ($Leaf -replace '[^A-Za-z0-9]+', '-').Trim('-') + '-' + "$([guid]::NewGuid())".Substring(0, 4); Kind = $Kind; Side = 'System'; DetectOnly = [bool]$DetectOnly; Undo = $true; Developer = "$Developer".Trim(); Items = @(); Files = @{} }
+    Save-Task
+    Set-TaskScript
+}
+
+function Get-TextHash($Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } }
+function Get-TaskEdit { @($Task.Files.Keys | Where-Object { $Now = Get-TextHash (Join-Path $Task.Folder $_); $Now -and $Now -ne $Task.Files[$_] } | Sort-Object) }    # scripts changed by hand since Studio wrote them
+
+function Save-Task {    # writes the scripts and the list. Everything is made first, so a mistake never leaves half of them behind
+    $New = [ordered]@{}
+    if ($Task.Items.Count) {
+        $Sides = @($Task.Items | ForEach-Object { Get-ItemSide $_ } | Sort-Object -Unique)
+        if ($Sides.Count -gt 1) { throw 'One script cannot do both, because Intune runs it either as System or as the signed-in user. Things under HKCU or in a user profile need the user, and the rest needs System. Make two of them.' }
+        $Task.Side = $Sides[0]
+        if ($Task.Kind -eq 'Platform') { $New['Platform-Script.ps1'] = Get-TaskText 'Platform' } else { $New['Detect.ps1'] = Get-TaskText 'Detect'; if (-not $Task.DetectOnly) { $New['Remediate.ps1'] = Get-TaskText 'Remediate' } }
+        if ($Task.Undo -and ($Task.Kind -eq 'Platform' -or -not $Task.DetectOnly) -and @($Task.Items | Where-Object { $_.Is -eq 'Registry' })) { $New['Undo.ps1'] = Get-TaskText 'Undo' }
+        $New['How to use in Intune.txt'] = Get-TaskGuide
+    }
+    foreach ($Old in @($Task.Files.Keys)) { if (-not $New.Contains($Old)) { $At = Join-Path $Task.Folder $Old; if ((Get-TextHash $At) -eq $Task.Files[$Old]) { Remove-Item -LiteralPath $At -Force } } }    # one Studio wrote and no longer needs
+    $Task.Files = @{}
+    foreach ($Name in $New.Keys) {
+        $At = Join-Path $Task.Folder $Name
+        [IO.File]::WriteAllText($At, $New[$Name], (New-Object Text.UTF8Encoding ($New[$Name] -match '[^\x00-\x7F]')))    # the mark at the front only if there are letters that need it
+        $Task.Files[$Name] = Get-TextHash $At
+    }
+    $Keep = [ordered]@{ Studio = '7.8' }
+    foreach ($Name in 'Name', 'Id', 'Kind', 'Side', 'DetectOnly', 'Undo', 'Developer', 'Items', 'Files') { $Keep[$Name] = $Task[$Name] }
+    $Keep.Items = @($Task.Items)
+    [IO.File]::WriteAllText((Join-Path $Task.Folder $TaskFile), (ConvertTo-Json $Keep -Depth 5), (New-Object Text.UTF8Encoding $false))
+}
+
+function Set-TaskItem([int]$Num, $Item) {    # adds one (-1), changes one, or takes one off ($null). If it cannot be saved, the list stays as it was
+    $Was  = @($Task.Items)
+    $List = New-Object Collections.ArrayList
+    foreach ($One in $Was) { [void]$List.Add($One) }
+    if ($null -eq $Item) { $List.RemoveAt($Num) } else { [void](Get-ItemCode $Item); if ($Num -lt 0) { [void]$List.Add($Item) } else { $List[$Num] = $Item } }
+    foreach ($Key in @($List | Where-Object { $_.Is -eq 'Registry' -and (Get-ItemWant $_) -eq 'Key' } | ForEach-Object { Get-ItemKey $_ })) {
+        if ($List | Where-Object { $_.Is -eq 'Registry' -and (Get-ItemWant $_) -eq 'Set' -and "$(Get-ItemKey $_)\".StartsWith("$Key\", 'OrdinalIgnoreCase') }) { throw "The list removes all of $Key and also sets a value in it, so it could never be right. Take one of them off." }
+    }
+    $Task.Items = $List.ToArray()
+    try { Save-Task } catch { $Task.Items = $Was; throw }
+    Set-TaskScript
+}
+
+# ---- Finding and reading scripts, made here or anywhere else ----
+$IsDetect = '(?i)detect(ion)?'
+$IsFix    = '(?i)remediat(e|ion)|(?<![a-z])fix(?![a-z])'
+
+function Find-Task($Path, [switch]$Here) {    # every job at or below a folder. -Here = also take one script on its own
+    $Dirs = @((Get-Item -LiteralPath $Path -ErrorAction Stop)) + @(Get-ChildItem -LiteralPath $Path -Recurse -Directory -ErrorAction SilentlyContinue | Where-Object { "$($_.Attributes)" -notmatch 'ReparsePoint' })
+    foreach ($Dir in $Dirs) {
+        if ((Test-Path -LiteralPath (Join-Path $Dir.FullName $TaskFile))) { @{ Made = $true; Folder = $Dir.FullName; Name = $Dir.Name }; continue }
+        $All  = @(Get-ChildItem -LiteralPath $Dir.FullName -File -Filter *.ps1 -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.ps1' -and $_.Name -notlike 'MERO-Deploy-*' } | Sort-Object Name)
+        $Find = @($All | Where-Object { $_.BaseName -match $IsDetect -and $_.BaseName -notmatch $IsFix })
+        $Mend = @($All | Where-Object { $_.BaseName -match $IsFix -and $_.BaseName -notmatch $IsDetect })
+        if (-not $Find -and -not $Mend) {
+            if ($Here -and $Dir.FullName -eq $Dirs[0].FullName -and $All.Count -eq 1) { @{ Kind = 'Platform'; Folder = $Dir.FullName; Name = $All[0].BaseName; Platform = $All[0].FullName } }
+            continue
+        }
+        $Used = @()
+        foreach ($One in $Find) {
+            $Word = ($One.BaseName -replace $IsDetect) -replace '[^A-Za-z0-9]'
+            $Two  = @($Mend | Where-Object { $_.FullName -notin $Used -and (($_.BaseName -replace $IsFix) -replace '[^A-Za-z0-9]') -eq $Word })[0]
+            if (-not $Two -and $Find.Count -eq 1 -and $Mend.Count -eq 1) { $Two = $Mend[0] }    # one of each, whatever they are called
+            if (-not $Two -and -not ($Here -and $Dir.FullName -eq $Dirs[0].FullName) -and -not $Mend) { continue }    # only a detection script, such as the one a Win32 app uses
+            if ($Two) { $Used += $Two.FullName }
+            @{ Kind = 'Pair'; Folder = $Dir.FullName; Name = $(if ($Find.Count -gt 1) { $One.BaseName } else { $Dir.Name }); Detect = $One.FullName; Remediate = "$($Two.FullName)" }
+        }
+        foreach ($Two in $Mend | Where-Object { $_.FullName -notin $Used }) { @{ Kind = 'Pair'; Folder = $Dir.FullName; Name = $(if ($Mend.Count -gt 1) { $Two.BaseName } else { $Dir.Name }); Detect = ''; Remediate = $Two.FullName } }
+    }
+}
+
+function Set-TaskScript {    # which files the job is made of
+    $Task.Detect = $Task.Remediate = $Task.Platform = ''
+    if ($Task.Kind -eq 'Platform') { $Task.Platform = Join-Path $Task.Folder 'Platform-Script.ps1' } else { $Task.Detect = Join-Path $Task.Folder 'Detect.ps1'; if (-not $Task.DetectOnly) { $Task.Remediate = Join-Path $Task.Folder 'Remediate.ps1' } }
+}
+
+function Read-Task($One) {    # opens what Find-Task gave
+    if (-not $One.Made) { $New = @{ Made = $false; Items = @(); Files = @{}; Side = ''; Detect = ''; Remediate = ''; Platform = '' }; foreach ($Key in $One.Keys) { $New[$Key] = $One[$Key] }; $script:Task = $New; return }
+    $File = Join-Path $One.Folder $TaskFile
+    try { $Data = [IO.File]::ReadAllText($File) | ConvertFrom-Json } catch { throw "'$TaskFile' in that folder could not be read, so Studio cannot open the list. Move that file out of the folder, and Studio can still check the scripts. $_" }
+    $New = @{ Made = $true; Folder = $One.Folder; Name = "$($Data.Name)"; Id = "$($Data.Id)" -replace '[^A-Za-z0-9-]'; Kind = $(if ($Data.Kind -eq 'Platform') { 'Platform' } else { 'Pair' }); Side = $(if ($Data.Side -eq 'User') { 'User' } else { 'System' }); DetectOnly = $(if ($null -ne $Data.DetectOnly) { [bool]$Data.DetectOnly } else { [bool]$Data.ReportOnly }); Undo = [bool]$Data.Undo; Developer = "$($Data.Developer)"; Files = @{}; Items = @() }
+    if (-not $New.Name -or -not $New.Id) { throw "'$TaskFile' in that folder has no name in it, so it cannot be used." }
+    foreach ($Name in 'Detect.ps1', 'Remediate.ps1', 'Platform-Script.ps1', 'Undo.ps1', 'How to use in Intune.txt') { if ($Data.Files.$Name) { $New.Files[$Name] = "$($Data.Files.$Name)" } }    # only the names Studio uses, so the list can never point at another file
+    $New.Items = @(foreach ($Item in @($Data.Items) | Where-Object { $_ }) { $Row = @{}; foreach ($Part in $Item.PSObject.Properties) { $Row[$Part.Name] = "$($Part.Value)" }; $Row })
+    $script:Task = $New
+    Set-TaskScript
+}
+
+function Get-TaskScript { @('Detect', 'Remediate', 'Platform' | Where-Object { $Task[$_] -and (Test-Path -LiteralPath $Task[$_]) } | ForEach-Object { $Task[$_] }) }
+
+# ---- Checking them ----
+function Find-Ast($Ast, $Kind) { @($Ast.FindAll({ $args[0].GetType().Name -eq $Kind }.GetNewClosure(), $true)) }
+
+function Find-Private($Ast) {    # the lines where a password or key is written out, never the text itself
+    $Name = '(?i)(password|passwd|passphrase|pwd|secret|token|credential|api_?key|licen[cs]e_?key|product_?key|serial_?(key|number)|client_?secret|connection_?string)'
+    $Is   = { param($Value) $Value -is [Management.Automation.Language.StringConstantExpressionAst] -and $Value.StringConstantType -ne 'BareWord' -and $Value.Value.Trim().Length -ge 4 -and $Value.Value -notmatch '^(HK|[A-Za-z]:\\|\w+:\\)' }
+    foreach ($One in Find-Ast $Ast 'AssignmentStatementAst') { if ("$($One.Left)" -match $Name -and $One.Right -is [Management.Automation.Language.CommandExpressionAst] -and (& $Is $One.Right.Expression)) { $One.Extent.StartLineNumber } }
+    foreach ($One in Find-Ast $Ast 'HashtableAst') { foreach ($Pair in $One.KeyValuePairs) { if ("$($Pair.Item1)" -match $Name -and $Pair.Item2 -is [Management.Automation.Language.PipelineAst] -and (& $Is $Pair.Item2.PipelineElements[0].Expression)) { $Pair.Item1.Extent.StartLineNumber } } }
+    foreach ($One in Find-Ast $Ast 'CommandAst') {
+        for ($Num = 0; $Num -lt $One.CommandElements.Count - 1; $Num++) { if ($One.CommandElements[$Num] -is [Management.Automation.Language.CommandParameterAst] -and $One.CommandElements[$Num].ParameterName -match $Name -and (& $Is $One.CommandElements[$Num + 1])) { $One.Extent.StartLineNumber } }
+        if ("$($One.GetCommandName())" -eq 'ConvertTo-SecureString' -and "$One" -match '(?i)-AsPlainText' -and @($One.CommandElements | Where-Object { & $Is $_ })) { $One.Extent.StartLineNumber }
+    }
+    foreach ($One in $Ast.FindAll({ $args[0] -is [Management.Automation.Language.StringConstantExpressionAst] }, $true)) { if ($One.Value.Length -lt 2000 -and ($One.Value -match "$Name\s*=\s*[^\s`$`"'{(\\]{4,}" -or $One.Value -match '://[^/\s:@]+:[^/\s@]+@')) { $One.Extent.StartLineNumber } }
+}
+
+function Get-LookFor($Ast) {    # the words a script looks for, such as an app or service name, leaving out messages and the parts every script has
+    $Skip = 'hklm hkcu hkey local machine current user users registry software microsoft windows currentversion version uninstall wow6432node node displayname displayversion uninstallstring quietuninstallstring installlocation publisher silentlycontinue stop continue program files x86 x64 programdata appdata roaming temp system system32 exe msi log logs name value path true false not found error exit success string dword directory file property object null msiexec quiet norestart the and for installed'.Split(' ')
+    $Out  = @{}
+    foreach ($One in $Ast.FindAll({ $args[0] -is [Management.Automation.Language.StringConstantExpressionAst] -or $args[0] -is [Management.Automation.Language.ExpandableStringExpressionAst] }, $true)) {
+        $Up = $One.Parent; $Talk = $false
+        while ($Up) {    # part of a message, or the name of a command
+            if ($Up -is [Management.Automation.Language.CommandAst]) { if ("$($Up.GetCommandName())" -match '^(Write-|Out-|Add-Content|Start-Transcript|Log)|Log$|^Say$|Message' -or [object]::ReferenceEquals($Up.CommandElements[0], $One)) { $Talk = $true }; break }
+            $Up = $Up.Parent
+        }
+        $Left = if ($One.Parent.Parent -is [Management.Automation.Language.AssignmentStatementAst]) { "$($One.Parent.Parent.Left)" }
+        if ($Talk -or $Left -match '(?i)log|transcript|message|title' -or $One.StringConstantType -eq 'BareWord') { continue }
+        foreach ($Word in [regex]::Matches($One.Value, '[A-Za-z0-9][A-Za-z0-9-]{2,}')) { $Low = $Word.Value.ToLower(); if ($Low -notin $Skip -and $Low -match '[a-z]') { $Out[$Low] = $Word.Value } }
+    }
+    $Out
+}
+
+function Test-TaskScript($Path, $Kind) {    # Kind = Detect, Remediate or Platform. Returns what it is made of, for comparing
+    $Leaf = Split-Path $Path -Leaf
+    $script:Group = $Leaf
+    $Raw  = [IO.File]::ReadAllBytes($Path)
+    $Text = [IO.File]::ReadAllText($Path)
+    $Mark = $Raw.Length -ge 2 -and (($Raw[0] -eq 0xEF -and $Raw[1] -eq 0xBB) -or ($Raw[0] -eq 0xFF -and $Raw[1] -eq 0xFE) -or ($Raw[0] -eq 0xFE -and $Raw[1] -eq 0xFF))
+    if ($Raw.Length -ge 200KB) { Add FAIL "$Leaf is $([Math]::Round($Raw.Length / 1KB)) KB" 'Intune only takes scripts under 200 KB. Take out what it does not need.' }
+    if (-not $Mark -and $Text -match '[^\x00-\x7F]') { Add WARN "$Leaf has special letters or symbols that Windows PowerShell may read wrongly" 'Save it as UTF-8 with BOM, or use plain letters. Curly quotes and long dashes copied from a web page or Word are the usual cause.' }
+    if ($Raw.Length -ge 2 -and $Raw[0] -in 0xFF, 0xFE -and $Raw[1] -in 0xFF, 0xFE) { Add WARN "$Leaf is saved as Unicode (UTF-16)" 'Intune asks for UTF-8. In Notepad use Save as, and pick UTF-8.' }
+
+    $Errors = $Tokens = $null
+    $Ast  = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$Tokens, [ref]$Errors)
+    $Rows7 = @($Tokens | Where-Object { "$($_.Kind)" -in 'QuestionMark', 'QuestionQuestion', 'QuestionQuestionEquals', 'QuestionDot', 'QuestionLBracket', 'AndAnd', 'OrOr' } | ForEach-Object { $_.Extent.StartLineNumber })
+    $Lines = $Text -split '\r?\n'
+    foreach ($Bad in $Errors) { $Row = "$($Lines[$Bad.Extent.StartLineNumber - 1])"; if ($Row -match '\?\?|\?\.|&&|\|\||\)\s*\?\s*[^:]+:|\s\?\s+[^:]+\s:\s') { $Rows7 += $Bad.Extent.StartLineNumber } }    # Windows PowerShell sees these as mistakes
+    if ($Rows7) { Add FAIL "$Leaf uses code that only works in PowerShell 7 (line $(($Rows7 | Sort-Object -Unique) -join ', '))" 'Intune runs Windows PowerShell 5.1, so it would fail on every PC. Write a ? b : c as if (a) { b } else { c }, and split && and || into separate lines.' }
+    if ($Errors -and -not $Rows7) { Add FAIL "$Leaf has a mistake on line $($Errors[0].Extent.StartLineNumber): $($Errors[0].Message)" 'It cannot run until this is fixed.' }
+    if ($Errors -or $Rows7) { return }
+    Add PASS "$Leaf has no syntax errors"
+
+    $Calls = @(Find-Ast $Ast 'CommandAst')
+    $Names = @($Calls | ForEach-Object { "$($_.GetCommandName())" })
+    $Seven = @($Calls | Where-Object { ("$($_.GetCommandName())" -match '^(ForEach-Object|%)$' -and "$_" -match '\s-Parallel\b') -or ("$($_.GetCommandName())" -eq 'ConvertFrom-Json' -and "$_" -match '\s-AsHashtable\b') -or "$_" -match '\s-AsByteStream\b' -or "$($_.GetCommandName())" -match '^(Get-Error|Test-Json|pwsh(\.exe)?)$' })
+    if ($Seven -or ($Ast.ScriptRequirements.RequiredPSVersion -and $Ast.ScriptRequirements.RequiredPSVersion -gt [version]'5.1')) { Add FAIL "$Leaf needs PowerShell 7$(if ($Seven) { " (line $($Seven[0].Extent.StartLineNumber))" })" 'Intune runs Windows PowerShell 5.1, and PCs do not have PowerShell 7 unless you put it on.' }
+    $Asks = @($Calls | Where-Object { "$($_.GetCommandName())" -match '^(Read-Host|pause|Get-Credential|Out-GridView|ogv|choice(\.exe)?)$' }) + @(Find-Ast $Ast 'InvokeMemberExpressionAst' | Where-Object { "$_" -match '(?i)MessageBox\]?::Show|\.Popup\(|\.ShowDialog\(|::ReadKey\(|\.ReadKey\(|PromptForChoice' })
+    if ($Asks) { Add FAIL "$Leaf waits for someone to answer (line $($Asks[0].Extent.StartLineNumber))" 'Nobody can see it when Intune runs it, so it would hang until Intune stops it. Take that line out.' }
+    $Boot = @($Calls | Where-Object { "$($_.GetCommandName())" -match '^(Restart-Computer|Stop-Computer|shutdown(\.exe)?)$' })
+    if ($Boot) { Add $(if ($Kind -eq 'Platform') { 'WARN' } else { 'FAIL' }) "$Leaf restarts the PC (line $($Boot[0].Extent.StartLineNumber))" 'Microsoft says not to put a restart in these scripts. People would lose their work, and Intune would not hear how it went.' }
+    $Theirs = -not $Task.Made    # what Studio writes already runs the right way and has been through these
+    $Private = @(Find-Private $Ast)
+    if ($Private) { Add WARN "$Leaf looks like it holds a password or key (line $(($Private | Sort-Object -Unique) -join ', '))" 'Anyone who can read the script, or the log on the PC, can read it. Microsoft says to keep them out of these scripts.' }
+    if ($Text -match '(?i)Win32_Product\b') { Add WARN "$Leaf uses Win32_Product" 'It is very slow, and it makes Windows check and repair every .msi app on the PC. Read the Uninstall keys in the registry instead.' }
+    $Slow = 0; foreach ($One in $Calls | Where-Object { $_.GetCommandName() -eq 'Start-Sleep' }) { if ("$_" -and "$One" -match '(?i)^Start-Sleep\s+(-s\w*\s+)?(\d+)\s*$') { $Slow += [int]$Matches[2] } }
+    if ($Slow -ge 1800) { Add FAIL "$Leaf waits for $([Math]::Round($Slow / 60)) minutes" 'Intune stops a script after 30 minutes.' }
+    foreach ($Loop in @(Find-Ast $Ast 'WhileStatementAst') + @(Find-Ast $Ast 'DoWhileStatementAst')) { if ("$($Loop.Condition)" -match '^\s*(\$true|1)\s*$' -and -not (Find-Ast $Loop 'BreakStatementAst') -and -not (Find-Ast $Loop 'ExitStatementAst') -and -not (Find-Ast $Loop 'ReturnStatementAst')) { Add FAIL "$Leaf has a loop that never ends (line $($Loop.Extent.StartLineNumber))" 'Give it a way out, such as a number of tries.' } }
+
+    $UserSide = $Text -match '(?i)\bHKCU\b|HKEY_CURRENT_USER|\$env:(APPDATA|LOCALAPPDATA|USERPROFILE)\b|\$HOME\b'
+    $PcSide   = @($Calls | Where-Object { "$($_.GetCommandName())" -match '^(Set-|New-|Remove-|Stop-Service|Restart-Service)' -and "$_" -match '(?i)HKLM|HKEY_LOCAL_MACHINE|\$env:(ProgramFiles|ProgramData|windir|SystemRoot)|[A-Z]:\\(Program|Windows)' })
+    if ($Theirs) {
+        if ($UserSide -and $PcSide) { Add WARN "$Leaf changes things for the signed-in user and for the whole PC" 'Intune runs it as one or the other. As System, HKCU and the profile folders are System''s own. As the user, it cannot change the PC. Split it in two.' }
+        if ($Text -match '(?i)[A-Z]:\\Users\\(?!Public\b|Default\b|All Users\b|\*|\$|\{|%)[A-Za-z0-9]') { Add WARN "$Leaf has one person's own folder in it" 'It will only work on their PC. Use $env:LOCALAPPDATA or $env:USERPROFILE, and run it with the logged-on credentials.' }
+        if ($Text -match "(?<=['`"])\\\\[A-Za-z0-9]" -and -not $UserSide) { Add WARN "$Leaf uses a network folder" 'System has no access to most shares, and the PC may be at home. Put what it needs in a Win32 app instead.' }
+    }
+
+    # The exit codes, which are all Intune goes by
+    $Exits = @(Find-Ast $Ast 'ExitStatementAst' | ForEach-Object { "$($_.Pipeline)".Trim(' ()') }) + @(Find-Ast $Ast 'InvokeMemberExpressionAst' | Where-Object { "$($_.Expression) $($_.Member)" -match 'Environment\]? Exit$|SetShouldExit' } | ForEach-Object { "$($_.Arguments[0])" })
+    $One   = @($Exits | Where-Object { $_ -match '^\+?1$' }).Count
+    $Maybe = @($Exits | Where-Object { $_ -and $_ -notmatch '^[+-]?\d+$' }).Count
+    $Other = @($Exits | Where-Object { $_ -match '^[+-]?\d+$' -and [long]$_ -notin 0, 1 })
+    $Does  = @($Calls | Where-Object { "$($_.GetCommandName())" -match '^(Remove-|Set-ItemProperty|New-ItemProperty|New-Item$|Set-Service|Stop-|Restart-|Uninstall-|Disable-|Enable-|Rename-|Move-|Unregister-|Register-|Copy-Item|Set-Content|Add-Content|Out-File|Start-Process|Invoke-Expression|rm$|del$|rd$|sp$|kill$)' -or "$($_.GetCommandName())" -match '^(msiexec|reg|sc|schtasks|taskkill|icacls|wmic|net|dism)(\.exe)?$' -or "$_" -match '^&' })
+    if ($Kind -eq 'Detect') {
+        if (-not $One -and -not $Maybe) { Add FAIL "$Leaf never returns 1, so the fix will never run" "Intune only runs the remediation script when detection ends with exit 1.$(if ($Other) { " This one uses exit $($Other[0])." }) Add exit 1 where it finds the problem, and exit 0 where all is well." }
+        elseif ($Exits.Count -eq 1 -and $One -eq 1 -and $Ast.EndBlock.Statements.Count -and "$($Ast.EndBlock.Statements[-1])" -match '^exit\s+1$' -and -not (Find-Ast $Ast 'ReturnStatementAst')) { Add WARN "$Leaf always returns 1" 'The fix would run on every PC, every time. Add exit 0 for when there is nothing wrong.' }
+        else { Add PASS "$Leaf returns 1 when it finds a problem" }
+        $Change = @($Does | Where-Object { "$($_.GetCommandName())" -match '^(Remove-|Set-ItemProperty|New-ItemProperty|Set-Service|Stop-|Restart-|Uninstall-|Disable-|Rename-|Move-|Unregister-|msiexec|taskkill|rm$|del$|rd$)' -and "$($_.GetCommandName())" -notmatch '^(Remove-Variable|Stop-Transcript|Stop-Job|Remove-Job|Remove-PSDrive|Remove-Module|Remove-TypeData|Remove-CimSession)' })
+        if ($Theirs -and $Change) { Add WARN "$Leaf changes things ($($Change[0].GetCommandName()), line $($Change[0].Extent.StartLineNumber))" 'Detection should only look. It runs on every PC, before anyone knows there is a problem.' }
+        if ($Theirs -and -not @($Names | Where-Object { $_ -match '^(Write-(Output|Host)|echo)$' })) { Add INFO "$Leaf says nothing, so Intune cannot show what it found. Add Write-Output 'what it found' before each exit" }
+    }
+    else {
+        if (-not $One -and -not $Maybe -and -not $Other -and -not (Find-Ast $Ast 'ThrowStatementAst')) { Add WARN "$Leaf never says it failed" "It always ends with 0, so Intune would show a failure as a success$(if ($Kind -eq 'Platform') { ' and not try again' }). Check that it worked at the end, and use exit 1 if it did not." }
+        else { Add PASS "$Leaf can tell Intune when it fails" }
+        if ($Kind -eq 'Platform' -and $Theirs) {
+            $Twice = @($Calls | Where-Object { $Up = $_.Parent; while ($Up -and $Up.GetType().Name -notin 'IfStatementAst', 'TryStatementAst') { $Up = $Up.Parent }; -not $Up -and "$($_.GetCommandName())" -match '^(New-ItemProperty|New-LocalUser|New-LocalGroup|New-Service|Register-ScheduledTask|New-SmbShare|New-NetFirewallRule|Add-Content)$' -and "$_" -notmatch '(?i)\s-Force\b' })
+            if ($Twice) { Add WARN "$Leaf may not be safe to run twice ($($Twice[0].GetCommandName()), line $($Twice[0].Extent.StartLineNumber))" 'Intune tries a failed script up to three more times. Look whether it is already there before you make it.' }
+        }
+        if (-not $Does -and $Theirs) { Add INFO "$Leaf does not seem to change anything" }
+    }
+    @{ Ast = $Ast; Look = Get-LookFor $Ast; User = $UserSide; Items = [regex]::Match($Text, '(?ms)^\$Items = @\(\r?\n.*?^\)\r?$|^\$Bad = @\(\)\r?\n.*?(?=^\r?$)').Value }
+}
+
+function Test-Task {    # checks the job that is open
+    $Rows.Clear(); $Intune.Clear()
+    $script:Pack  = $null
+    $script:Group = 'Scripts'
+    if ($Task.Made -and -not $Task.Items.Count) { Add FAIL 'There is nothing on the list yet' 'Go to Build and add what should be true on the PC. Studio then writes the scripts.' }
+    else {
+        $Made = @{}
+        foreach ($Kind in $(if ($Task.Kind -eq 'Platform') { 'Platform' } elseif ($Task.Made -and $Task.DetectOnly) { 'Detect' } else { 'Detect', 'Remediate' })) {
+            $script:Group = 'Scripts'
+            if (-not $Task[$Kind] -or -not (Test-Path -LiteralPath $Task[$Kind])) { Add FAIL "There is no $(@{ Detect = 'detection'; Remediate = 'remediation'; Platform = 'platform' }[$Kind]) script" $(if ($Task.Made) { 'Go to Build and press Write the scripts again.' } elseif ($Kind -eq 'Detect') { 'Without one, Intune cannot tell which PCs need the fix. Put it in the same folder, with Detect in its name.' } else { 'Without one, Intune only reports the problem. Put it in the same folder, with Remediate in its name.' }); continue }
+            try { $Made[$Kind] = Test-TaskScript $Task[$Kind] $Kind } catch { Add FAIL "The check of $(Split-Path $Task[$Kind] -Leaf) could not finish: $_" 'Some checks have not run. Fix what it says and check again.' }
+        }
+        $script:Group = 'Together'
+        if ($Made.Detect -and $Made.Remediate) {
+            if ($Task.Made) {
+                if (($Made.Detect.Items -and $Made.Detect.Items -ceq $Made.Remediate.Items) -or -not @(Get-TaskEdit | Where-Object { $_ -like '*.ps1' -and $_ -ne 'Undo.ps1' })) { Add PASS 'Both scripts have the same list, so they look for the same things' }
+                elseif ("$($Made.Detect.Items)"[1] -ne "$($Made.Remediate.Items)"[1]) { Add WARN 'One of the scripts was changed by hand, so Studio cannot tell whether both look for the same things' 'Compare them by eye, or go to Build and press Write the scripts again.' }
+                else { Add FAIL 'The list in Detect.ps1 is not the same as in Remediate.ps1' 'One would look for something the other does not fix. Make them the same, or go to Build and press Write the scripts again.' }
+            }
+            elseif ($Made.Detect.Look.Count -and $Made.Remediate.Look.Count) {
+                if (@($Made.Detect.Look.Keys | Where-Object { $Made.Remediate.Look.ContainsKey($_) })) { Add PASS 'Both scripts look for the same things' }
+                else { Add WARN 'The two scripts do not seem to be about the same thing' "Detection looks for $((@($Made.Detect.Look.Values) | Sort-Object | Select-Object -First 4) -join ', '). The fix has $((@($Made.Remediate.Look.Values) | Sort-Object | Select-Object -First 4) -join ', '). If one was copied from another job, it would find one thing and fix another." }
+            }
+            else { Add INFO 'Studio could not tell whether both scripts look for the same thing, so compare them by eye' }
+        }
+        if ($Task.Made) {
+            $Hand = @(Get-TaskEdit)
+            if ($Hand) { Add WARN "Changed by hand since Studio wrote it: $($Hand -join ', ')" 'That is fine, but changing anything in Build writes the scripts again and those edits are lost.' }
+            foreach ($Item in $Task.Items) { if ($Item.Is -eq 'Registry' -and (Get-ItemWant $Item) -eq 'Set' -and (Get-ScriptWord "$($Item.Name)=$($Item.Data)")) { Add WARN "The registry value $($Item.Name) looks like a password or key" 'Anyone who can read the script can read it.' } }
+            if ($Task.Kind -eq 'Pair') { Add INFO $(if ($Task.DetectOnly) { 'Detect only: it finds the PCs and changes nothing. To fix them too, pick Detect and remediate in Build' } else { 'Detect and remediate: it makes the changes as soon as you assign it. Start with a small pilot group' }) }
+            else { Add INFO 'It makes the changes as soon as you assign it. Start with a small pilot group' }
+            if (@($Task.Items | Where-Object { $_.Is -eq 'Own' })) { Add INFO 'Studio cannot check what your own lines do, so test them in Sandbox and on a pilot PC' }
+        }
+        elseif (@($Made.Values | Where-Object { $_.User })) { Add INFO "It uses the signed-in user's own settings, so set 'Run this script using the logged-on credentials' to Yes" }
+        $First = @(Get-TaskScript) + $Task.Folder | Select-Object -First 1
+        if (Test-Shared $First) { Add WARN "The scripts are in a folder that other people may be able to change, or it could not be checked: $($Task.Folder)" 'They could add their own code to what you send out. Keep it in a folder that only you and administrators can change, on a drive of this PC.' }
+        $User = if ($Task.Made) { $Task.Side -eq 'User' } else { [bool]@($Made.Values | Where-Object { $_.User }) }
+        Add-Intune 'Name' $Task.Name
+        if ($Task.Made) { Add-Intune 'Description' "Makes sure that: $((@($Task.Items) | ForEach-Object { Get-ItemAbout $_ }) -join '. ')" }
+        if ($Task.Kind -eq 'Platform') { Add-Intune 'Script location' "$($Task.Platform)" } else { Add-Intune 'Detection script file' "$($Task.Detect)"; Add-Intune 'Remediation script file' $(if ($Task.Made -and $Task.DetectOnly) { 'Leave empty' } else { "$($Task.Remediate)" }) }
+        Add-Intune 'Run using the logged-on credentials' $(if ($User) { 'Yes' } else { 'No' })
+        Add-Intune 'Enforce script signature check' 'No'
+        Add-Intune 'Run script in 64-bit PowerShell' 'Yes'
+        if ($Task.Kind -ne 'Platform') { Add-Intune 'Schedule' 'Daily' }
+    }
+    Close-Check
+}
+
+function Test-AllTask($Path) {    # checks every job in a folder
+    $script:Found = @(foreach ($One in @(Find-Task $Path)) {
+        try { Read-Task $One; Test-Task } catch { $Rows.Clear(); Add FAIL "$_"; $script:Fails = 1 }
+        [pscustomobject]@{ Folder = $One.Folder; Task = $One; Name = $(if ($One.Name) { $One.Name } else { Split-Path $One.Folder -Leaf }); Fails = $Fails; Warns = @($Rows | Where-Object { $_.State -eq 'WARN' }).Count
+                           First = (@($Rows | Where-Object { $_.State -eq 'FAIL' }) + @($Rows | Where-Object { $_.State -eq 'WARN' }) | Select-Object -First 1).Text; Old = $false }
+    })
+    $script:Task = $null
+    Get-WholePage $Path
+}
+
+# ---- Testing one in Windows Sandbox ----
+$TaskSandbox = @'
+$Host.UI.RawUI.WindowTitle = 'MERO Deploy Studio - Sandbox test'
+Copy-Item C:\MERO\Scripts C:\Scripts -Recurse
+Write-Host 'This runs as an administrator in the Sandbox, not as System, so try it on a pilot PC too.' -ForegroundColor Yellow
+function Say($Good, $Yes, $No) { if ($Good) { Write-Host "PASS - $Yes" -ForegroundColor Green } else { $script:Bad = $true; Write-Host "FAIL - $No" -ForegroundColor Red } }
+function Run($File, $What) {
+    Write-Host "`n$What..." -ForegroundColor Cyan
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Scripts\$File" | Out-Host
+    $script:Code = $LASTEXITCODE
+    Write-Host "Exit code $Code"
+}
+function New-Folder($Path) {           # as an installer running as System would leave it, and not as your own folder
+    $Top = $Path
+    while ((Split-Path $Top) -and -not (Test-Path -LiteralPath (Split-Path $Top))) { $Top = Split-Path $Top }
+    if (Test-Path -LiteralPath $Path) { return }
+    New-Item $Path -ItemType Directory -Force | Out-Null
+    icacls.exe $Top /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+    icacls.exe $Top /reset /T /C /Q | Out-Null
+}
+$Bad = $false
+Write-Host "`nSetting up the problem..." -ForegroundColor Cyan
+@@SETUP@@
+@@STEPS@@
+Write-Host $(if ($Bad) { "`nSomething is not right. Look at the red lines above." } else { "`nAll done, and everything passed." }) -ForegroundColor $(if ($Bad) { 'Red' } else { 'Green' })
+Write-Host 'Close the Sandbox when you are done.'
+'@
+
+function Get-SetupCode($Item, $Num, $Installer, $Switch) {    # lines that put the problem on a clean PC, and lines that check it was put back after an undo
+    switch ($Item.Is) {
+        'Registry' {
+            $Want = Get-ItemWant $Item
+            $Kind = if ($Want -eq 'Value') { 'DWord' } elseif ($Want -eq 'Key') { 'String' } else { (Get-ItemData $Item)[1] }
+            $Data = if ($Want -eq 'Value') { '1' } elseif ($Want -eq 'Key') { 'MERO test' } elseif ($Kind -in 'DWord', 'QWord') { if ((Get-ItemData $Item)[0] -match "^(0|\[long\]'0')$") { '1' } else { '0' } } else { 'MERO test' }
+            $Root = (Get-ItemKey $Item) -replace '^HKLM', 'HKEY_LOCAL_MACHINE' -replace '^HKCU', 'HKEY_CURRENT_USER'
+            if ($Want -eq 'Key') {    # with a key inside it, so the test covers that too
+                return @{ Do = "foreach (`$One in $(Quote $Root), $(Quote "$Root\MERO test")) { [Microsoft.Win32.Registry]::SetValue(`$One, 'MERO test', 'MERO test') }; Write-Host $(Quote "    Made the key $(Get-ItemKey $Item)")"
+                          Back = "`"`$([Microsoft.Win32.Registry]::GetValue($(Quote "$Root\MERO test"), 'MERO test', `$null))`" -eq 'MERO test'" }
+            }
+            $Put  = if ($Kind -eq 'DWord') { "[int]$Data" } elseif ($Kind -eq 'QWord') { "[long]$Data" } else { Quote $Data }
+            @{ Do = "[Microsoft.Win32.Registry]::SetValue($(Quote $Root), $(Quote (Get-ItemName $Item)), $Put, '$Kind'); Write-Host $(Quote "    Set $($Item.Name) to something else")"
+               Back = "`"`$([Microsoft.Win32.Registry]::GetValue($(Quote $Root), $(Quote (Get-ItemName $Item)), `$null))`" -eq '$Data'" }
+        }
+        'File' {
+            $Path = Get-ItemPath $Item
+            $Full = if ($Path -like 'AppData\*') { "(Join-Path `$env:USERPROFILE $(Quote $Path))" } else { "$(Quote $Path)" }
+            $Days = [int]"0$("$($Item.Days)".Trim())"
+            if ($Days) { @{ Do = "New-Folder $Full`nforeach (`$One in 'MERO old.txt', 'MERO new.txt') { Set-Content (Join-Path $Full `$One) 'test' }`n`$Old = Get-Item -LiteralPath (Join-Path $Full 'MERO old.txt'); `$Old.CreationTime = `$Old.LastWriteTime = (Get-Date).AddDays(-$($Days + 30)); Write-Host $(Quote "    Made an old and a new file in $($Item.Path)")"
+                           Keep = "Test-Path -LiteralPath (Join-Path $Full 'MERO new.txt')" } }
+            elseif ([IO.Path]::GetExtension($Path)) { @{ Do = "New-Folder (Split-Path $Full); Set-Content -LiteralPath $Full 'test'; Write-Host $(Quote "    Made $($Item.Path)")" } }
+            else { @{ Do = "New-Folder $Full; Set-Content (Join-Path $Full 'MERO test.txt') 'test'; Write-Host $(Quote "    Made $($Item.Path)")" } }
+        }
+        'App' {
+            if ($Installer) {
+                $At = "C:\MERO\Old\$(Split-Path $Installer -Leaf)"
+                $Go = if ($Installer -like '*.msi') { "'msiexec.exe' $(Quote "/i `"$At`" /qn /norestart")" } else { "$(Quote $At) $(Quote $Switch)" }
+                return @{ Do = "`$Run = Start-Process $Go -Wait -PassThru; Write-Host `"    Installer finished, exit code `$(`$Run.ExitCode)`"" }
+            }
+            $Key  = "$(if ((Get-ItemSide $Item) -eq 'User') { 'HKCU\Software' } else { 'HKLM\SOFTWARE' })\Microsoft\Windows\CurrentVersion\Uninstall\MERO-Test-$Num"
+            $Line, $Arch = "$($Item.Branch)".Trim() -split '\s+'
+            $Ver  = if ($Line) { "$Line.1" } else { '1.0' }
+            $Name = "$("$($Item.AppName)".Trim())$(if ($Arch) { " ($Arch)" })"
+            @{ Do = "`$Key = $(Quote ($Key -replace '^(HKLM|HKCU)', '$1:')); New-Item `$Key -Force | Out-Null`nSet-ItemProperty `$Key DisplayName $(Quote $Name); Set-ItemProperty `$Key DisplayVersion '$Ver'; Set-ItemProperty `$Key QuietUninstallString '`"C:\Windows\System32\reg.exe`" delete $Key /f'; Write-Host $(Quote "    Made a pretend entry for $Name in Add or Remove Programs")" }
+        }
+        default { @{ Do = "`$null = Read-Host $(Quote "    Studio cannot set this one up: $($Item.About). Do it by hand now, then press Enter")" } }
+    }
+}
+
+function New-TaskTest($Installer, $Switch, $Online) {    # returns the .wsb file to open
+    $Temp = New-TempFolder
+    $To   = Join-Path $Temp 'Scripts'
+    [void](New-Item $To -ItemType Directory)
+    $Live = { param($From, $Name) $Text = [IO.File]::ReadAllText($From) -replace '(?m)^(\s*\$ReportOnly\s*=\s*)\$true', '$1$false'; [IO.File]::WriteAllText((Join-Path $To $Name), $Text, (New-Object Text.UTF8Encoding $true)) }    # the copy in the test really fixes it
+    if ($Installer) { [void](New-Item (Join-Path $Temp 'Old') -ItemType Directory); Copy-Item -LiteralPath $Installer (Join-Path $Temp 'Old') }
+    $Setup = @(); $Back = @(); $Keep = @(); $Num = 0
+    foreach ($Item in $Task.Items) { $Num++; $Set = Get-SetupCode $Item $Num $Installer $Switch; $Setup += $Set.Do; if ($Set.Back) { $Back += $Set.Back }; if ($Set.Keep) { $Keep += $Set.Keep }; if ($Item.Is -eq 'App') { $Installer = '' } }    # a real installer is for the first app on the list
+    if (-not $Task.Made) { $Setup += "`$null = Read-Host '    Studio does not know what these scripts fix. Set up the problem by hand now, then press Enter'" }
+    $Steps = @()
+    if ($Task.Kind -eq 'Platform') {
+        & $Live $Task.Platform 'Platform-Script.ps1'
+        if ($Task.Made) { [IO.File]::WriteAllText((Join-Path $To 'Detect.ps1'), (Get-TaskText 'Detect'), (New-Object Text.UTF8Encoding $true)); $Steps += "Run 'Detect.ps1' 'Looking for the problem'", "Say (`$Code -eq 1) 'the problem is there' 'the problem could not be set up, so this is not a fair test'" }
+        $Steps += "Run 'Platform-Script.ps1' 'Running your script'", "Say (`$Code -eq 0) 'it says it worked' 'it says it failed, so Intune would try again'", "Run 'Platform-Script.ps1' 'Running it a second time, as Intune may do'", "Say (`$Code -eq 0) 'it is safe to run twice' 'it fails the second time'"
+        if ($Task.Made) { $Steps += "Run 'Detect.ps1' 'Looking again'", "Say (`$Code -eq 0) 'the problem has gone' 'the problem is still there'" }
+    }
+    else {
+        & $Live $Task.Detect 'Detect.ps1'
+        if ($Task.Made -and $Task.DetectOnly) { $Steps += "Run 'Detect.ps1' 'Detection, with the problem there'", "Say (`$Code -eq 1) 'it finds the problem' 'it does not find the problem'"; $Keep = @(); $Back = @() }
+        else {
+        & $Live $Task.Remediate 'Remediate.ps1'
+        $Steps += "Run 'Detect.ps1' 'Detection, with the problem there'", "Say (`$Code -eq 1) 'it finds the problem, so Intune would run the fix' 'it does not find the problem, so the fix would never run'",
+                  "Run 'Remediate.ps1' 'Remediation'", "Say (`$Code -eq 0) 'it says it worked' 'it says it failed'",
+                  "Run 'Detect.ps1' 'Detection again'", "Say (`$Code -eq 0) 'the problem has gone' 'the problem is still there'"
+        }
+    }
+    foreach ($One in $Keep) { $Steps += "Say ($One) 'newer files were left alone' 'a newer file was deleted too'" }
+    $Undo = Join-Path $Task.Folder 'Undo.ps1'
+    if ($Task.Made -and $Back -and $Task.Undo -and (Test-Path -LiteralPath $Undo)) {
+        & $Live $Undo 'Undo.ps1'
+        $All = ($Back | ForEach-Object { "($_)" }) -join ' -and '
+        $Steps += "Run 'Undo.ps1' 'Undo'", "Say ($All) 'the old registry values are back' 'the old registry values did not come back'"
+    }
+    $Text = Fill $TaskSandbox @{ '@@SETUP@@' = $Setup -join "`r`n"; '@@STEPS@@' = $Steps -join "`r`n" }
+    [void](Get-ScriptLine $Text)
+    [IO.File]::WriteAllText((Join-Path $Temp 'Test.ps1'), $Text, (New-Object Text.UTF8Encoding $true))
+    Save-Wsb $Temp $Online
 }
 
 # ---- The results page, in MERO Endpoint colours ----
@@ -1822,12 +2729,13 @@ function show(state, tab) {
 function Get-Page {
     $N = @{}
     foreach ($State in 'FAIL', 'WARN', 'PASS') { $N[$State] = @($Rows | Where-Object { $_.State -eq $State }).Count }
-    $script:Verdict = if ($N.FAIL) { 'Not ready to wrap' } elseif ($N.WARN) { 'Nearly ready to wrap' } else { 'Ready to wrap' }
+    $script:Verdict = if ($N.FAIL) { "Not ready to $(if ($Task) { 'use' } else { 'wrap' })" } elseif ($N.WARN) { "Nearly ready to $(if ($Task) { 'use' } else { 'wrap' })" } else { "Ready to $(if ($Task) { 'use' } else { 'wrap' })" }
 
     $Page  = $Style + "<div class='hero'><div class='wrap'><div class='top'><div class='brand'><span class='mark' style='color:#0B0F17'>&gt;_</span>MERO <span>Deploy Studio</span></div><div class='when'>$(Get-Date -Format 'dd/MM/yyyy HH:mm')</div></div>"
     $Did   = if ($JustMade) { 'Your package has been made. Studio then checked' } else { 'Studio has checked' }
     $Next  = if ($N.FAIL) { 'Fix the items marked FAIL, then press Check package.' } elseif ($N.WARN) { 'Look at the items marked WARN, then press Test in Sandbox.' } else { 'Press Test in Sandbox, then Wrap for Intune.' }
-    $Page += "<div class='kick'>PACKAGE CHECK RESULTS</div><h1>$Verdict</h1><div class='did'>$Did the script, installer, settings and logo. Nothing has been installed.</div><div class='did'><b>Next:</b> $Next</div><div class='path'>$([Net.WebUtility]::HtmlEncode($Folder))</div>$(if ($Note) { "<div class='note'>$Note</div>" })<div class='bar'>"
+    if ($Task) { $Next = if ($N.FAIL) { 'Fix the items marked FAIL, then check again.' } elseif ($N.WARN) { 'Look at the items marked WARN, then test in Sandbox.' } else { 'Test in Sandbox, then add it to Intune.' } }
+    $Page += "<div class='kick'>$(if ($Task) { 'SCRIPT CHECK RESULTS' } else { 'PACKAGE CHECK RESULTS' })</div><h1>$Verdict</h1><div class='did'>$(if ($Task) { 'Studio has read the scripts. Nothing has been run.' } else { "$Did the script, installer, settings and logo. Nothing has been installed." })</div><div class='did'><b>Next:</b> $Next</div><div class='path'>$([Net.WebUtility]::HtmlEncode($(if ($Task) { $Task.Folder } else { $Folder })))</div>$(if ($Note) { "<div class='note'>$Note</div>" })<div class='bar'>"
     foreach ($Part in ('PASS', '#22C55E'), ('WARN', '#F59E0B'), ('FAIL', '#EF4444')) { if ($N[$Part[0]]) { $Page += "<div style='flex:$($N[$Part[0]]) 1 0%;background:$($Part[1])'></div>" } }
     $Page += "</div><div class='tabs'><a class='on' onclick=`"show('', this)`">Everything</a><a onclick=`"show('fail', this)`"><b>$($N.FAIL)</b> to fix</a><a onclick=`"show('warn', this)`"><b>$($N.WARN)</b> to look at</a><a onclick=`"show('pass', this)`"><b>$($N.PASS)</b> passed</a></div></div></div><div class='wrap main'>"
 
@@ -1872,13 +2780,18 @@ function Get-Welcome {
 if (-not $Folder -and (Get-ChildItem -Path (Join-Path $Main '*') -Include 'MERO-Deploy-*.ps1' -Exclude $Own)) { $Folder = $Main }
 if ($Folder) {
     if (Test-Path -LiteralPath $Folder -PathType Leaf) { $Folder = Split-Path $Folder }    # a file was dropped, use its folder
-    $All = @(Find-Package $Folder)
-    if ($All.Count -gt 1) { $Whole = $Folder } else { Set-PackageFolder $(if ($All) { $All[0] } else { $Folder }) }    # a folder of packages, or the one that is in there
+    $All  = @(Find-Package $Folder)
+    $Task = $null
+    $Some = @(if (-not $All) { Find-Task $Folder -Here })    # no packages, so it may be detection and remediation scripts
+    if ($Some.Count -gt 1) { $Whole = $Folder; $WholeTask = $true }
+    elseif ($Some) { Read-Task $Some[0]; $Folder = $null }
+    elseif ($All.Count -gt 1) { $Whole = $Folder } else { Set-PackageFolder $(if ($All) { $All[0] } else { $Folder }) }    # a folder of packages, or the one that is in there
 }
 Add-Type -AssemblyName System.Drawing
 
 if ($Report) {    # no window
-    if ($Whole) { Test-AllPackage $Whole; $Rows.Clear(); $Found | Where-Object { $_.First } | ForEach-Object { Write-Host "$($_.Name): $($_.First)" } }
+    if ($Whole) { if ($WholeTask) { Test-AllTask $Whole } else { Test-AllPackage $Whole }; $Rows.Clear(); $Found | Where-Object { $_.First } | ForEach-Object { Write-Host "$($_.Name): $($_.First)" } }
+    elseif ($Task) { Test-Task }
     else { Test-Package }
     $Blind = @($NoAccess | ForEach-Object { "$($_.TargetObject)" })
     try { Set-Content -LiteralPath $Report $Html -Encoding UTF8 -ErrorAction Stop } catch { Write-Host "The report could not be saved: $_"; exit 1 }
@@ -1891,6 +2804,21 @@ if ($Report) {    # no window
 # ---- Window ----
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 Add-Type -AssemblyName System.Windows.Forms    # only for the folder picker, which WPF does not have
+
+if ($PSCommandPath -like '*MERO-Deploy-Studio.ps1') {    # one at a time. The tests run a copy with another name
+    $New  = $false
+    $Once = New-Object Threading.Mutex $true, 'Local\MERO.DeployStudio', ([ref]$New)    # Windows lets go of it when Studio closes, even if it crashes
+    if (-not $New) {
+        $Over = New-Object Windows.Forms.Form -Property @{ TopMost = $true }    # so the message is not behind another window
+        [void][Windows.Forms.MessageBox]::Show($Over, 'MERO Deploy Studio is already running.', 'MERO Deploy Studio', 'OK', 'Information')
+        try {    # then bring the open one to the front
+            Add-Type -Namespace Mero -Name Front -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr w); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);'
+            $Win = @(Get-Process powershell | Where-Object { $_.Id -ne $PID -and $_.MainWindowTitle -like '*MERO Deploy Studio' })[0].MainWindowHandle
+            if ($Win) { if ([Mero.Front]::IsIconic($Win)) { [void][Mero.Front]::ShowWindow($Win, 9) }; [void][Mero.Front]::SetForegroundWindow($Win) }
+        } catch { }
+        exit 0
+    }
+}
 
 $IconFile = Join-Path $PSScriptRoot 'Studio.ico'
 $LookFile = Join-Path $PSScriptRoot 'Studio.json'    # remembers light or dark
@@ -2099,7 +3027,7 @@ $MainXaml = @'
   <TextBlock x:Name="Path" Foreground="#C8CED8" FontFamily="Consolas" FontSize="12.5" VerticalAlignment="Center" Margin="14,4,12,0" TextTrimming="CharacterEllipsis"/>
  </DockPanel>
  <Grid x:Name="Route">
-  <Grid VerticalAlignment="Top" Margin="0,27,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8*"/><ColumnDefinition/></Grid.ColumnDefinitions><Border Grid.Column="1" Height="4" Background="{DynamicResource RAIL}"/><Border x:Name="Done" Grid.Column="1" Height="4" Background="#FF5A1F"/></Grid>
+  <Grid VerticalAlignment="Top" Margin="0,27,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition x:Name="Rail" Width="8*"/><ColumnDefinition/></Grid.ColumnDefinitions><Border Grid.Column="1" Height="4" Background="{DynamicResource RAIL}"/><Border x:Name="Done" Grid.Column="1" Height="4" Background="#FF5A1F"/></Grid>
   <UniformGrid Rows="1">%STOPS%</UniformGrid>
  </Grid>
 </StackPanel></Border>
@@ -2119,7 +3047,7 @@ $MainXaml = @'
 $MainXaml = $MainXaml.Replace('%STOPS%', $(foreach ($One in $Stops) {
     "<Button x:Name=`"Stop$($One[0])`" Uid=`"go:$($One[0])`" Style=`"{StaticResource Stop}`"><StackPanel>" +
     "<Border x:Name=`"Node$($One[0])`" Width=`"34`" Height=`"34`" CornerRadius=`"17`" BorderThickness=`"4`" HorizontalAlignment=`"Center`"><TextBlock x:Name=`"Glyph$($One[0])`" FontFamily=`"Segoe MDL2 Assets`" FontSize=`"13`" HorizontalAlignment=`"Center`" VerticalAlignment=`"Center`"/></Border>" +
-    "<TextBlock Text=`"$($One[1])`" FontSize=`"14.5`" FontWeight=`"SemiBold`" HorizontalAlignment=`"Center`" Margin=`"0,6,0,0`"/><TextBlock x:Name=`"Sub$($One[0])`" FontSize=`"12`" Opacity=`"0.82`" HorizontalAlignment=`"Center`" TextTrimming=`"CharacterEllipsis`" Margin=`"0,1,0,0`"/></StackPanel></Button>"
+    "<TextBlock x:Name=`"Word$($One[0])`" Text=`"$($One[1])`" FontSize=`"14.5`" FontWeight=`"SemiBold`" HorizontalAlignment=`"Center`" Margin=`"0,6,0,0`"/><TextBlock x:Name=`"Sub$($One[0])`" FontSize=`"12`" Opacity=`"0.82`" HorizontalAlignment=`"Center`" TextTrimming=`"CharacterEllipsis`" Margin=`"0,1,0,0`"/></StackPanel></Button>"
 }))
 
 $SayXaml = @'
@@ -2342,11 +3270,11 @@ function Show-Installed {    # a list of the apps on this PC, returns the one th
     $Got.Is
 }
 
-function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find, [switch]$Installed) {    # a small form, returns false if cancelled
+function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find, [switch]$Installed, $Tell) {    # a small form, returns false if cancelled. $Tell says in words what the answers will do
     $D = New-Window $AskXaml
     $D.Window.Title     = $Title
     $D.Window.MaxHeight = [Windows.SystemParameters]::WorkArea.Height - 30    # small screen: the boxes scroll, so the button can always be reached
-    $Boxes = @{}
+    $Boxes = @{}; $Only = @()    # boxes that are only shown for some choices
     if ($Installed) {    # offer to fill the form in from an app on this PC
         $Pick = New-Object Windows.Controls.Button
         $Pick.Content = 'Pick an app on this PC...'
@@ -2367,11 +3295,40 @@ function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find,
         $Label.FontSize     = 12.5
         $Label.Margin       = '0,0,0,5'
         $Box = New-Object Windows.Controls.TextBox
-        if ($Field[2]) { $Box.AcceptsReturn = $true; $Box.TextWrapping = 'Wrap'; $Box.VerticalScrollBarVisibility = 'Auto'; $Box.Height = $Field[2] }
+        if ($Field[2] -is [array]) {    # a few choices to pick from. The box itself is not shown, it only holds the answer
+            $Pickers = New-Object Windows.Controls.WrapPanel
+            $Pickers.Margin = '-4,0,0,10'
+            $Box.Text = if ("$($Answers[$Field[0]])" -in $Field[2]) { "$($Answers[$Field[0]])" } else { $Field[2][0] }
+            foreach ($Word in $Field[2]) {
+                $One = New-Object Windows.Controls.RadioButton
+                $One.Content   = $Word
+                $One.Style     = $D.Window.FindResource('Tab')
+                $One.Tag       = $Box
+                $One.IsChecked = $Word -eq $Box.Text
+                $One.Add_Checked({ $this.Tag.Text = "$($this.Content)" })
+                [Windows.Automation.AutomationProperties]::SetName($One, "$($Field[1]) $Word")
+                [void]$Pickers.Children.Add($One)
+            }
+            [void]$D.Fields.Children.Add($Label)
+            [void]$D.Fields.Children.Add($Pickers)
+            if ($Field[4]) { $Only += @{ For = $Field[4]; Parts = @($Label, $Pickers) } }
+            $Boxes[$Field[0]] = $Box
+            continue
+        }
+        if ($Field[2]) { $Box.AcceptsReturn = $true; $Box.TextWrapping = 'Wrap'; $Box.VerticalScrollBarVisibility = 'Auto'; $Box.Height = $Field[2]; if ($Field[2] -gt 100) { $Box.FontFamily = 'Consolas'; $Box.AcceptsTab = $true; $Box.TextWrapping = 'NoWrap'; $Box.HorizontalScrollBarVisibility = 'Auto'; $Box.VerticalContentAlignment = 'Top' } }
         $Box.Text   = "$($Answers[$Field[0]])"
         $Box.Margin = '0,0,0,12'
         [void]$D.Fields.Children.Add($Label)
         [void]$D.Fields.Children.Add($Box)
+        [Windows.Automation.AutomationProperties]::SetName($Box, $Field[1])
+        $Note = $null
+        if ($Field[3]) {    # an example under the box
+            $Box.Margin = '0,0,0,4'
+            $Note = New-Object Windows.Controls.TextBlock -Property @{ Text = $Field[3]; TextWrapping = 'Wrap'; FontSize = 12; Margin = '2,0,0,14' }
+            $Note.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'MUTE')
+            [void]$D.Fields.Children.Add($Note)
+        }
+        if ($Field[4]) { $Only += @{ For = $Field[4]; Parts = @($Label, $Box, $Note) } }
         $Boxes[$Field[0]] = $Box
         if (-not $Start) { $Start = $Box }
     }
@@ -2383,6 +3340,15 @@ function Show-Question($Title, $Fields, $Answers, $OkText, [switch]$Logo, $Find,
         $Seek.Add_Click({ $Use = Open-SwitchPage $Find $Boxes.AppName.Text; if ($Use -and -not $Boxes.InstallArgs.Text.Trim()) { $Boxes.InstallArgs.Text = $Use } })
         [void]$D.Fields.Children.Add($Seek)
     }
+    if ($Tell) {
+        $Says = New-Object Windows.Controls.TextBlock -Property @{ TextWrapping = 'Wrap'; FontWeight = 'SemiBold'; Margin = '0,4,0,6' }
+        [void]$D.Fields.Children.Add($Says)
+    }
+    $Sync = {    # shows the boxes this choice needs, and says what will happen
+        foreach ($One in $Only) { foreach ($Part in $One.Parts) { if ($Part) { $Part.Visibility = if ($Boxes.Want.Text -in $One.For) { 'Visible' } else { 'Collapsed' } } } }
+        if ($Tell) { $Now = @{}; foreach ($Name in $Boxes.Keys) { $Now[$Name] = $Boxes[$Name].Text }; $Says.Text = "$(& $Tell $Now)" }
+    }
+    if ($Tell -or $Only) { foreach ($Box in @($Boxes.Values)) { $Box.Add_TextChanged({ & $Sync }) }; & $Sync }
     $D.Ok.Content = $OkText
     $D.Ok.Add_Click({ $D.Window.DialogResult = $true })
     if ($Logo) {
@@ -2876,6 +3842,7 @@ $MoreItems = @(
         Update-Window
         [void](Say "Made $Name in the Files folder and set the script to apply it.`n`nIt holds: $Was$(if ($Old) { "`nand everything that was in $Old" })`n`nThose settings were taken out of the install box, because the transform now carries them.")
     }, 'Transforms'),
+    @('Scripts and Remediations...', '', { $script:Choose = $true; Show-View }, 'Remediations'),
     @('Make old version remediation...', '', {
         $Set = @{ AppName = "$($Pack.App)"; Version = "$($Pack.Version)"; Branch = "$($Pack.Set.Branch)"; UninstallArgs = "$($Pack.Set.UninstallArgs)"; CloseApps = ($Pack.Set.CloseApps -join ', '); NeedNew = 'Yes'; ReportOnly = 'Yes'; Developer = Get-Developer }
         $Fields = @('AppName', 'App name, as shown in Add or Remove Programs'), @('Version', 'Remove anything older than this version'), @('Branch', 'Keep to one release line, such as 8.0 x64, for .NET, Python or Java (blank = every version)'), @('UninstallArgs', 'Silent switch to uninstall an .exe version'),
@@ -2897,7 +3864,7 @@ $MoreItems = @(
     }, 'More tools'),
     @('Check a folder of packages...', '', { $Pick = Select-Folder 'Pick the folder that holds your packages' $Folder; if ($Pick) { Open-Whole $Pick } }, 'More tools'),
     @('Save this report...', 'Folder', {
-        $To = Select-File '' 'Web page (*.html)|*.html' "$(if ($Pack) { Get-PackageName } else { 'Folder' }) check $(Get-Date -Format 'yyyy-MM-dd').html"
+        $To = Select-File '' 'Web page (*.html)|*.html' "$(if ($Task) { $Task.Name -replace '[\\/:*?"<>|]' } elseif ($Pack) { Get-PackageName } else { 'Folder' }) check $(Get-Date -Format 'yyyy-MM-dd').html"
         if ($To) { Set-Content -LiteralPath $To $Html -Encoding UTF8; Start-Process $To }
     }, 'More tools'),
     @('Open the package folder', 'Pack', { Start-Process explorer.exe "`"$Folder`"" }, 'More tools'),
@@ -2946,14 +3913,15 @@ function Get-TransformNote {    # why there is no transform to make, or nothing 
 }
 
 function Test-Need($Kind) {    # can this be used right now?
-    switch ($Kind) { 'Pack' { [bool]$Pack } 'Installer' { [bool]$Pack.Installer } 'Msi' { $Pack.Installer.Extension -eq '.msi' } 'Settings' { [bool]$Pack -and -not (Get-TransformNote) } 'Folder' { [bool]$Folder } default { $true } }
+    switch ($Kind) { 'Pack' { [bool]$Pack } 'Installer' { [bool]$Pack.Installer } 'Msi' { $Pack.Installer.Extension -eq '.msi' } 'Settings' { [bool]$Pack -and -not (Get-TransformNote) } 'Folder' { [bool]$Folder -or [bool]$Task } default { $true } }
 }
 
 function Open-Whole($Path) {
     if (-not (Find-Package $Path)) { throw 'There are no MERO Deploy packages in that folder.' }
     $script:Whole  = $Path
     $script:Folder = $Path
-    $script:Pack   = $null
+    $script:Pack   = $script:Task = $null
+    $script:Choose = $script:WholeTask = $false
     Update-Window
 }
 
@@ -3000,9 +3968,9 @@ function Get-Many($Num, $One, $Many) { "$Num $(if ($Num -eq 1) { $One } else { $
 function Get-CheckXaml($N) {    # the checks of one package, what to look at first on the left
     $Next = if     ($N.FAIL) { 'Fix what is marked below, then check again.' }
             elseif ($N.WARN) { "Look at $(if ($N.WARN -eq 1) { 'the thing' } else { "the $($N.WARN) things" }) below, then test in Sandbox." }
-            else             { 'Test it in Sandbox, then wrap it.' }
+            else             { "Test it in Sandbox, then $(if ($Task) { 'add it to Intune' } else { 'wrap it' })." }
     $Top  = @($Rows | Where-Object { $_.State -eq 'FAIL' }) + @($Rows | Where-Object { $_.State -eq 'WARN' })
-    $Left = Get-HeadXaml $Verdict "$Next Nothing has been installed on this PC."
+    $Left = Get-HeadXaml $Verdict "$Next Nothing has been $(if ($Task) { 'run' } else { 'installed' }) on this PC."
     if ($Top) {
         $Hash = @($Rows | Where-Object { $_.Text -match '^SHA-256 [0-9a-f]{64}' }).Count
         $Left += Get-CardXaml $(foreach ($Row in $Top) {
@@ -3017,7 +3985,7 @@ function Get-CheckXaml($N) {    # the checks of one package, what to look at fir
     Get-PairXaml $Left (Get-ListXaml "$(Get-Many $N.PASS 'check' 'checks') passed" @($Rows | Where-Object { $_.State -eq 'PASS' }) '0,7,0,4')
 }
 
-function Get-StopText { if ($Fails) { "$(Get-Many $Fails 'thing needs' 'things need') fixing first. Look at Check package." } }
+function Get-StopText { if ($Fails) { "$(Get-Many $Fails 'thing needs' 'things need') fixing first. Look at $(if ($Task) { 'Check scripts' } else { 'Check package' })." } }
 
 function Get-TestXaml {
     $App = "$("$($Pack.App)".TrimEnd(' -')) $($Pack.Version)".Trim()
@@ -3048,16 +4016,16 @@ function Get-WrapXaml {
 
 function Get-IntuneXaml {    # the settings to type into Intune, each with a copy button
     $Num = 0
-    (Get-HeadXaml 'Add to Intune' 'Add a Windows app (Win32) and upload the .intunewin file, then copy these into it.') + "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,0,0,1' Margin='0,18,0,0'><StackPanel>" + (@(foreach ($Item in $Intune) {
-        "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,1,0,0' Padding='0,10,0,10' MinHeight='46'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='190'/><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions><TextBlock Text='$(X $Item.Name)' FontWeight='SemiBold' VerticalAlignment='Center'/>" +
+    (Get-HeadXaml 'Add to Intune' $(if (-not $Task) { 'Add a Windows app (Win32) and upload the .intunewin file, then copy these into it.' } elseif ($Task.Kind -eq 'Platform') { 'In Intune, go to Devices > Scripts and remediations > Platform scripts, press Add, then copy these into it.' } else { 'In Intune, go to Devices > Scripts and remediations, press Create, then copy these into it.' })) + "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,0,0,1' Margin='0,18,0,0'><StackPanel>" + (@(foreach ($Item in $Intune) {
+        "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,1,0,0' Padding='0,10,0,10' MinHeight='46'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='$(if ($Task) { 270 } else { 190 })'/><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions><TextBlock Text='$(X $Item.Name)' TextWrapping='Wrap' FontWeight='SemiBold' VerticalAlignment='Center'/>" +
         "<TextBox Grid.Column='1' Style='{DynamicResource Read}' Text='$(X $Item.Value)' VerticalAlignment='Center'$(if ($Item.Name -like '*command') { " FontFamily='Consolas' FontSize='13'" })/><Button Grid.Column='2' Style='{DynamicResource Icon}' Uid='copy:$Num' Content='&#xE8C8;' ToolTip='Copy' AutomationProperties.Name='$(X "Copy $($Item.Name)")' VerticalAlignment='Center' Margin='14,0,0,0'/></Grid></Border>"
         $Num++
     }) -join '') + '</StackPanel></Border>'
 }
 
 function Get-WholeXaml {    # every package in a folder, the ones to fix first
-    $Out = Get-HeadXaml $Verdict 'Studio checked every package in this folder. Nothing has been installed. Press a name to open that package.'
-    foreach ($Part in @('Fix these', 'FAIL', { $_.Fails }), @('Look at these', 'WARN', { -not $_.Fails -and $_.Warns }), @('Ready to wrap', 'PASS', { -not $_.Fails -and -not $_.Warns })) {
+    $Out = Get-HeadXaml $Verdict $(if ($WholeTask) { 'Studio checked every job in this folder. Nothing has been run. Press a name to open that one.' } else { 'Studio checked every package in this folder. Nothing has been installed. Press a name to open that package.' })
+    foreach ($Part in @('Fix these', 'FAIL', { $_.Fails }), @('Look at these', 'WARN', { -not $_.Fails -and $_.Warns }), @("Ready to $(if ($WholeTask) { 'use' } else { 'wrap' })", 'PASS', { -not $_.Fails -and -not $_.Warns })) {
         $Some = @($Found | Where-Object $Part[2])
         if (-not $Some) { continue }
         $Out += "<TextBlock Text='$($Part[0]) ($($Some.Count))' FontSize='15' FontWeight='SemiBold' Margin='0,24,0,-8'/>" + (Get-CardXaml $(foreach ($One in $Some) {
@@ -3070,18 +4038,201 @@ function Get-WholeXaml {    # every package in a folder, the ones to fix first
 }
 
 function Get-WelcomeXaml {
-    $About = @{ 'Make a removal package' = 'E74D', 'Takes an app off PCs. Nothing is installed.'; 'Make old version remediation' = 'E90F', 'Intune scripts that find and clear old versions.'; 'Check a folder of packages' = 'E8FD', 'Checks them all and lists what to fix first.'; 'Help' = 'E897', 'Switches, exit codes and common problems.' }
+    $Jobs1 = @{ 'Make a removal package' = 'E74D', 'Takes an app off PCs. Nothing is installed.'; 'Scripts and Remediations' = 'E90F', 'Find a problem on PCs and fix it, or check your scripts.'; 'Check a folder of packages' = 'E8FD', 'Checks them all and lists what to fix first.'; 'Help' = 'E897', 'Switches, exit codes and common problems.' }
     $Num  = 0
-    $Free = foreach ($One in $MoreItems | Where-Object { -not $_[1] -and $_[0] -ne 'About' }) {    # the whole row is the button
+    $Free = foreach ($One in $MoreItems | Where-Object { $Jobs1.ContainsKey($_[0].TrimEnd('.')) }) {    # the whole row is the button
         $Name = $One[0].TrimEnd('.')
         "<Border BorderBrush='{DynamicResource LINE}' BorderThickness='0,$([int]($Num -gt 0)),0,0' Padding='4'><Button Style='{DynamicResource Pick}' Uid='more:$([array]::IndexOf($MoreItems, $One))' AutomationProperties.Name='$(X $Name)'><Grid><Grid.ColumnDefinitions><ColumnDefinition Width='28'/><ColumnDefinition/></Grid.ColumnDefinitions>" +
-        "<TextBlock FontFamily='Segoe MDL2 Assets' Text='&#x$($About[$Name][0]);' FontSize='14' Foreground='{DynamicResource MUTE}' VerticalAlignment='Top' Margin='0,3,0,0'/><StackPanel Grid.Column='1'><TextBlock Text='$(X $Name)' FontWeight='SemiBold' TextWrapping='Wrap'/><TextBlock Text='$(X $About[$Name][1])' FontSize='12' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,1,0,0'/></StackPanel></Grid></Button></Border>"
+        "<TextBlock FontFamily='Segoe MDL2 Assets' Text='&#x$($Jobs1[$Name][0]);' FontSize='14' Foreground='{DynamicResource MUTE}' VerticalAlignment='Top' Margin='0,3,0,0'/><StackPanel Grid.Column='1'><TextBlock Text='$(X $Name)' FontWeight='SemiBold' TextWrapping='Wrap'/><TextBlock Text='$(X $Jobs1[$Name][1])' FontSize='12' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,1,0,0'/></StackPanel></Grid></Button></Border>"
         $Num++
     }
     Get-PairXaml ((Get-HeadXaml 'Start with an installer' 'Studio takes it through the five steps above, from installer to Intune.') + (Get-CardXaml @(
         (Get-RowXaml 'E710' 'Make a new package' 'Pick an .exe or .msi. Studio makes the folders, script, detection and settings for you, all named to one standard.' (Get-ButtonXaml 'new' 'New package' '' 'Main') -First),
         (Get-RowXaml 'E8B7' 'Open a package' 'One you already have, or a folder that holds several. Studio checks it.' (Get-ButtonXaml 'open' 'Open package' '' 'Line'))))) `
         "<TextBlock Text='No package needed' FontSize='15' FontWeight='SemiBold' Margin='0,11,0,2'/><TextBlock Text='Jobs you can do on their own.' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,3,0,0'/>$(Get-CardXaml $Free)"
+}
+
+# ---- Scripts and Remediations: the pages ----
+function Get-ChooseXaml {    # the first question: which kind
+    $New = @(
+        (Get-RowXaml 'E90F' 'Proactive Remediation' 'Finds a problem, and fixes it if you want it to, again and again. Best for keeping something that way. Intune now calls it Remediations. It needs Windows Enterprise E3 or E5.' (Get-ButtonXaml 'job:pair' 'Make a Proactive Remediation' '' 'Main') -First),
+        (Get-RowXaml 'E943' 'Platform Script' 'Runs once on each PC. Best for setting something up. It works with any Intune licence.' (Get-ButtonXaml 'job:platform' 'Make a Platform Script' '' 'Line')))
+    $Old = @(
+        (Get-RowXaml 'E73E' 'Check scripts you already have' 'Pick a folder, with one job in it or many. Studio says what is wrong and changes nothing.' @((Get-ButtonXaml 'job:folder' 'Pick a folder' ''), (Get-ButtonXaml 'job:files' 'Pick the files' '')) -First),
+        (Get-RowXaml 'E74D' 'Clear up old versions of an app' 'Removes anything older than the version you deploy.' (Get-ButtonXaml 'job:old' 'Make the scripts' '')))
+    Get-PairXaml ((Get-HeadXaml 'Scripts and Remediations' 'Say what should be true on a PC, and Studio writes the scripts. If you change your mind, you can switch from one kind to the other later.') + (Get-CardXaml $New)) ("<TextBlock Text='Or start from something else' FontSize='15' FontWeight='SemiBold' Margin='0,11,0,2'/><TextBlock Text='Nothing is run on this PC.' Foreground='{DynamicResource MUTE}' Margin='0,3,0,0'/>" + (Get-CardXaml $Old))
+}
+
+function Get-TickXaml($Do, $Text, $Note, $On, $Can = $true) { "<CheckBox Uid='$Do' Content='$(X $Text)' IsChecked='$([bool]$On)' IsEnabled='$([bool]$Can)' Margin='0,16,0,0'/><TextBlock Text='$(X $Note)' Foreground='{DynamicResource MUTE}' FontSize='12.5' TextWrapping='Wrap' Margin='27,4,0,0'/>" }
+
+function Get-BuildXaml {    # the list, and what to add to it
+    $Num   = 0
+    $Lines = @(foreach ($Item in $Task.Items) {
+        $Note = switch ($Item.Is) {
+            'Registry' { switch (Get-ItemWant $Item) { 'Key' { 'With everything in it' } 'Value' { "$(Get-ItemKey $Item)" } default { "$(Get-ItemKey $Item)`n$($Item.Type)" } } }
+            'App'      { "Every version$(if ($Item.Branch) { " in $($Item.Branch)" })$(if ($Item.CloseApps) { ". If $($Item.CloseApps) is open: $("$($Item.IfOpen)".ToLower())" })" }
+            'File'     { if ($Item.Days) { 'Newer files and the folder itself are kept' } else { 'With everything in it' } }
+            default    { 'Your own lines' }
+        }
+        $Text = switch ($Item.Is) { 'Registry' { if ((Get-ItemWant $Item) -eq 'Key') { "Remove the key $(Get-ItemKey $Item)"; break }; "$($Item.Name) $(if ((Get-ItemWant $Item) -eq 'Value') { 'is gone' } else { "is $(if (Get-ScriptWord "$($Item.Name)=$($Item.Data)") { '***' } elseif ("$($Item.Data)") { $Item.Data } else { 'blank' })" })" } default { Get-ItemAbout $Item } }
+        Get-RowXaml $ItemKinds[$Item.Is].Icon $Text $Note @((Get-ButtonXaml "item:edit:$Num" 'Change' ''), (Get-ButtonXaml "item:drop:$Num" 'Take off' '')) -First:($Num -eq 0)
+        $Num++
+    })
+    if (-not $Lines) { $Lines = @(Get-RowXaml 'E946' 'Nothing on the list yet' 'Add the first thing with the buttons below. For an empty pair to fill in yourself, pick My own lines.' -First) }
+    $Add  = foreach ($Is in $ItemKinds.Keys) { Get-ButtonXaml "item:add:$Is" $ItemKinds[$Is].Text $ItemKinds[$Is].Icon 'Line' }
+    $Left = (Get-HeadXaml 'What should be true on the PC?' $(if ($Task.Kind -eq 'Platform') { 'Studio writes one script from this list. It looks first, fixes what is not right, then looks again.' } else { 'Studio writes the detection and the fix from this one list, so they always match.' })) +
+            (Get-CardXaml $Lines) + "<TextBlock Text='Add to the list' FontSize='15' FontWeight='SemiBold' Margin='0,24,0,0'/><WrapPanel>$($Add -join '')</WrapPanel>"
+    $Reg   = [bool]@($Task.Items | Where-Object { $_.Is -eq 'Registry' })
+    $Right = "<TextBlock Text='$(if ($Task.Kind -eq 'Platform') { 'Platform Script' } else { 'Proactive Remediation' })' FontSize='15' FontWeight='SemiBold' Margin='0,11,0,0'/>"
+    $Look = $Task.Kind -ne 'Platform' -and $Task.DetectOnly
+    if ($Task.Kind -ne 'Platform') {
+        $Right += "<TextBlock Text='What should it do?' Margin='0,14,0,5'/><WrapPanel Margin='-4,0,0,0'>" + ((@('job:look', 'Detect only', $Look), @('job:mend', 'Detect and remediate', (-not $Look)) | ForEach-Object { "<RadioButton Style='{DynamicResource Tab}' Uid='$($_[0])' Content='$($_[1])' IsChecked='$($_[2])'/>" }) -join '') + "</WrapPanel>"
+        $Right += "<TextBlock Text='$(if ($Look) { 'Finds PCs with the problem and tells you in Intune. Nothing is changed. Studio makes Detect.ps1 only.' } else { 'Finds the problem and fixes it, as soon as you assign it. Studio makes Detect.ps1 and Remediate.ps1.' })' Foreground='{DynamicResource MUTE}' FontSize='12.5' TextWrapping='Wrap' Margin='0,6,0,0'/>"
+    }
+    if (-not $Look) { $Right += Get-TickXaml 'job:undo' 'Make an undo script' $(if ($Reg) { 'Keeps a copy of the old registry values and keys on each PC, and makes Undo.ps1 to put them back.' } else { 'Only for the registry. Apps and files cannot be brought back.' }) ($Task.Undo -and $Reg) $Reg }
+    $Right += "<TextBlock Text='Runs as' FontWeight='SemiBold' Margin='0,22,0,2'/><TextBlock Text='$(if (-not $Task.Items.Count) { 'Studio works this out from the list.' } elseif ($Task.Side -eq 'User') { 'The signed-in user, because it is about their own settings or files.' } else { 'System, because it is about the whole PC.' })' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap'/>"
+    $Right += "<TextBlock Text='Need the other kind?' FontWeight='SemiBold' Margin='0,22,0,2'/><TextBlock Text='Keeps the list and writes the files again.' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap'/>" + $(if ($Task.Kind -eq 'Platform') { Get-ButtonXaml 'job:swap' 'Make it a Proactive Remediation' '' } else { Get-ButtonXaml 'job:swap' 'Make it a Platform Script' '' })
+    Get-PairXaml $Left $Right
+}
+
+function Get-TaskTestXaml {
+    $Can  = -not $Fails
+    $Look = $Task.Made -and $Task.Kind -ne 'Platform' -and $Task.DetectOnly
+    $Text = if ($Look) { 'Checks that Detect.ps1 finds it. Nothing is fixed, because this job is detect only.' } elseif ($Task.Kind -eq 'Platform') { 'Runs the script twice, as Intune may do, and checks that it is right afterwards.' } else { 'Detects it, fixes it, then detects again. Intune does the same.' }
+    if ($Task.Undo -and $Task.Made -and -not $Look -and @($Task.Items | Where-Object { $_.Is -eq 'Registry' })) { $Text += ' Then it runs the undo and checks that too.' }
+    (Get-HeadXaml 'Test in Sandbox' 'Tries the scripts in a throwaway copy of Windows. Your PC is not touched.') +
+    (Get-CardXaml @(, (Get-RowXaml 'E768' $(if ($Look) { 'Set up the problem, then find it' } elseif ($Task.Made) { 'Set up the problem, then fix it' } else { 'You set up the problem, then Studio runs the fix' }) "$Text The results show in the Sandbox window." (Get-ButtonXaml 'tasktest' 'Start the test' '' 'Main' $Can) -First))) +
+    "<TextBlock Text='It runs as an administrator, not as System. It cannot properly test BIOS settings, some Store apps, or anything that needs your company network, so check those on a pilot PC.' Foreground='{DynamicResource MUTE}' TextWrapping='Wrap' Margin='0,18,0,0'/>"
+}
+
+function Open-Task($One) {    # shows one job, on Build if there is nothing in it yet
+    Read-Task $One
+    $script:Folder = $script:Whole = $script:Pack = $script:Wrapped = $script:Previous = $null
+    $script:Choose = $script:WholeTask = $false
+    $script:Stop = if ($Task.Made -and -not $Task.Items.Count) { 'Edit' } else { 'Check' }
+    Update-Window
+}
+
+function Open-TaskFolder($Pick) {    # one job, or a folder of them. True if there was one
+    $All = @(Find-Task $Pick -Here)
+    if (-not $All) { return $false }
+    if ($All.Count -eq 1) { Open-Task $All[0]; return $true }
+    $script:Folder = $script:Whole = $Pick
+    $script:Pack = $script:Task = $null
+    $script:Choose = $false; $script:WholeTask = $true
+    Update-Window
+    $true
+}
+
+function Show-NewTask($Kind) {
+    $Set  = @{ Name = ''; Developer = Get-Developer }
+    $Word = if ($Kind -eq 'Platform') { 'Platform Script' } else { 'Proactive Remediation' }
+    $Ask  = @(@('Name', 'What is it for? Such as Turn off TLS 1.0 and 1.1'), @('Developer', 'Developer, for the script header (remembered for next time)'))
+    if ($Kind -ne 'Platform') { $Ask += , @('Do', 'What should it do? You can change this later', @('Detect only', 'Detect and remediate')) }
+    if (-not (Show-Question "New $Word" $Ask $Set 'Choose where to save')) { return }
+    if (($Set.Name -replace '\W').Length -lt 3) { throw 'Give it a name of at least 3 letters, such as Turn off TLS 1.0.' }
+    Save-Developer $Set.Developer
+    $In = Select-Folder "Pick where to put the new $Word. It gets its own folder"
+    if (-not $In) { return }
+    New-Task $Set.Name $Kind $In $Set.Developer -DetectOnly:($Set.Do -eq 'Detect only')
+    Open-Task @{ Made = $true; Folder = $Task.Folder }
+}
+
+function Test-Overwrite {    # before the scripts are written again. True if nothing would be lost, or they do not mind
+    $Hand = @(Get-TaskEdit)
+    -not $Hand -or (Say "$($Hand -join ' and ') $(if ($Hand.Count -eq 1) { 'was' } else { 'were' }) changed by hand. This writes the scripts again, so those edits would be lost.`n`nCarry on?" 'Question' 'YesNo' 'No') -eq 'Yes'
+}
+
+function Update-Task($Name, $Value) {    # changes one thing about the job and writes the scripts again. If it cannot be saved, it stays as it was
+    if (-not (Test-Overwrite)) { Show-View; return }
+    $Was = $Task[$Name]
+    $Task[$Name] = $Value
+    try { Save-Task } catch { $Task[$Name] = $Was; Show-View; throw }
+    Set-TaskScript
+    Update-Window
+}
+
+function Get-ItemTell($Item) {    # what the registry form will do, in words, while it is filled in
+    if (-not "$($Item.Key)".Trim()) { return 'Paste a registry key and Studio shows here what will happen.' }
+    $Item.Is = 'Registry'
+    try { [void](Get-ItemCode $Item) } catch { return "$_" }
+    $Key  = Get-ItemKey $Item
+    $Who  = if ((Get-ItemSide $Item) -eq 'User') { 'for the signed-in user' } else { 'for everyone on the PC' }
+    switch (Get-ItemWant $Item) {
+        'Key'   { "Removes $Key and everything inside it, $Who." }
+        'Value' { "Removes only the value $($Item.Name) from $Key, $Who. The rest of the key stays." }
+        default { "Sets $($Item.Name) to $(if ("$($Item.Data)") { $Item.Data } else { 'blank' }) in $Key, $Who. It is added if it is not there." }
+    }
+}
+
+function Show-Item($Is, [int]$Num = -1) {    # the form for one thing on the list. It stays open until it is right, or they cancel
+    $Kind = $ItemKinds[$Is]
+    if (-not (Test-Overwrite)) { return }
+    $Ans  = @{}
+    if ($Num -ge 0) { foreach ($Key in $Task.Items[$Num].Keys) { $Ans[$Key] = $Task.Items[$Num][$Key] } }
+    if ($Is -eq 'Registry' -and $Num -ge 0) {    # the words the first 7.8 used
+        $Ans.Want = @{ Key = 'Remove a whole key'; Value = 'Remove a value'; Set = 'Add or change a value' }[(Get-ItemWant $Ans)]
+        $Ans.Type = switch -wildcard ("$($Ans.Type)") { 'Number*' { 'DWORD (number)' } 'Big*' { 'QWORD (big number)' } 'Text with*' { 'String with %variables%' } 'Text' { 'String' } default { $_ } }
+    }
+    while (Show-Question $Kind.Text $Kind.Ask $Ans $(if ($Num -ge 0) { 'Save' } else { 'Add to the list' }) -Installed:($Is -eq 'App') -Tell $(if ($Is -eq 'Registry') { ${function:Get-ItemTell} })) {
+        $Ans.Is = $Is
+        if ($Is -eq 'Registry' -and (Get-ItemWant $Ans) -ne 'Set') { $Ans.Data = ''; if ((Get-ItemWant $Ans) -eq 'Key') { $Ans.Name = '' } }    # nothing left over from a box that is not shown
+        try { Set-TaskItem $Num $Ans; Update-Window; return } catch { [void](Say "$_" 'Warning') }
+    }
+}
+
+function Start-TaskTest {
+    $Exe = "$env:windir\System32\WindowsSandbox.exe"
+    if (-not (Test-Path $Exe)) { throw "Windows Sandbox is not turned on. It needs Windows Pro or Enterprise.`n`nSearch the Start menu for 'Turn Windows features on or off', tick Windows Sandbox and restart." }
+    $Installer = ''; $Ans = @{ Args = '' }
+    $App = @($Task.Items | Where-Object { $_.Is -eq 'App' })[0]
+    if ($App) {
+        $Reply = Say "Do you have an installer for $($App.AppName)?`n`nYes puts the real app on first, which is the best test. No uses a pretend entry in Add or Remove Programs, which only tests that the scripts find it and run its uninstall command." 'Question' 'YesNoCancel'
+        if ($Reply -eq 'Cancel') { return }
+        if ($Reply -eq 'Yes') {
+            $Installer = Select-Installer "Pick an installer for $($App.AppName)"
+            if (-not $Installer) { return }
+            if ($Installer -like '*.exe') {
+                $Ans.Args = "$((Get-InstallerKind $Installer).Use)"; if (-not $Ans.Args) { $Ans.Args = '/S' }
+                if (-not (Show-Question 'The installer' @(, @('Args', "Silent switch for $(Split-Path $Installer -Leaf)")) $Ans 'Start the test')) { return }
+            }
+        }
+    }
+    $Online = if ($Installer -or -not $Task.Made) { (Say "Does this need the internet?`n`nNo is safer. With Yes, it can also reach your own network while the test runs." 'Question' 'YesNo' 'No') -eq 'Yes' }
+    Start-Process $Exe "`"$(New-TaskTest $Installer $Ans.Args $Online)`""
+}
+
+function Invoke-Job($Do) {    # the buttons on these pages
+    switch -regex ($Do) {
+        '^start$'     { if (Close-Editor) { $script:Choose = $true; Show-View }; break }
+        '^back$'      { $script:Choose = $false; Show-View; break }
+        '^pair$'      { Busy 'Working...' { Show-NewTask 'Pair' }; break }
+        '^platform$'  { Busy 'Working...' { Show-NewTask 'Platform' }; break }
+        '^folder$'    { Busy 'Checking...' { $Pick = Select-Folder 'Pick a folder of scripts. One job, or many' $Folder; if ($Pick -and -not (Open-TaskFolder $Pick)) { throw "Studio found no detection and remediation scripts there. It looks for files with Detect and Remediate in their names.`n`nUse Pick the files if yours are called something else." } }; break }
+        '^files$'     {
+            Busy 'Checking...' {
+                $One = Select-File 'Pick the detection script, or a Platform Script' 'PowerShell scripts (*.ps1)|*.ps1'
+                if (-not $One) { return }
+                $New   = @{ Kind = 'Platform'; Folder = Split-Path $One; Name = [IO.Path]::GetFileNameWithoutExtension($One); Platform = $One }
+                $Reply = Say "Is there a remediation script that goes with $(Split-Path $One -Leaf)?`n`nNo checks it as a Platform Script." 'Question' 'YesNoCancel'
+                if ($Reply -eq 'Cancel') { return }
+                if ($Reply -eq 'Yes') {
+                    $Two = Select-File 'Pick the remediation script' 'PowerShell scripts (*.ps1)|*.ps1'
+                    if (-not $Two) { return }
+                    $New = @{ Kind = 'Pair'; Folder = Split-Path $One; Name = $New.Name; Detect = $One; Remediate = $Two }
+                }
+                Open-Task $New
+            }
+            break
+        }
+        '^old$'       { Start-More @($MoreItems | Where-Object { $_[0] -like 'Make old version*' })[0]; break }
+        '^(look|mend)$' { if ($Task.DetectOnly -ne ($Do -eq 'look')) { Busy 'Saving...' { Update-Task 'DetectOnly' ($Do -eq 'look') } }; break }
+        '^undo$'      { Busy 'Saving...' { Update-Task 'Undo' (-not $Task.Undo) }; break }
+        '^swap$'      { Busy 'Saving...' { Update-Task 'Kind' $(if ($Task.Kind -eq 'Platform') { 'Pair' } else { 'Platform' }) }; break }
+        '^write$'     { Busy 'Saving...' { if (Test-Overwrite) { Save-Task; Set-TaskScript; Update-Window; $script:Hint = 'The scripts have been written again' } }; break }
+        '^open$'      { Start-Process explorer.exe "`"$($Task.Folder)`""; break }
+        '^raw$'       { foreach ($One in @(Get-TaskScript)) { Open-RawScript $One }; $script:Stop = 'Check'; Show-View; $script:Hint = $UI.Status.Text = 'When you have saved the raw scripts, press Check again'; break }
+    }
 }
 
 function Set-Foot($Buttons, [switch]$Quiet) {    # the buttons at the bottom: what it does, words, icon, and whether it can be pressed. The last one is the main one, unless the page has its own
@@ -3113,33 +4264,39 @@ function Get-RawScript {    # the script to open by hand: the one that was read,
 }
 
 function Show-View {    # draws what Studio knows now. It checks nothing
-    $Mode = if (-not $Folder) { 'Welcome' } elseif ($Whole) { 'Whole' } else { 'Pack' }
-    if ($Mode -ne 'Pack' -or -not $Pack) { $script:Stop = 'Check' }
-    if ($Stop -eq 'Edit' -and -not $Ed) { try { New-Editor } catch { $script:Ed = $null; $script:Stop = 'Check'; $Bad = "The settings in this script could not be read. $_" } }
+    $Mode = if ($Choose) { 'Choose' } elseif ($Task) { 'Task' } elseif (-not $Folder) { 'Welcome' } elseif ($Whole) { 'Whole' } else { 'Pack' }
+    if ($Mode -eq 'Task') { if ($Stop -eq 'Wrap' -or ($Stop -eq 'Edit' -and -not $Task.Made)) { $script:Stop = 'Check' } }
+    elseif ($Mode -ne 'Pack' -or -not $Pack) { $script:Stop = 'Check' }
+    $Live = $Mode -in 'Pack', 'Task'    # there is something open, so the stops can be used
+    if ($Mode -eq 'Pack' -and $Stop -eq 'Edit' -and -not $Ed) { try { New-Editor } catch { $script:Ed = $null; $script:Stop = 'Check'; $Bad = "The settings in this script could not be read. $_" } }
     $N = @{}
-    foreach ($State in 'FAIL', 'WARN', 'PASS') { $N[$State] = if ($Mode -eq 'Pack') { @($Rows | Where-Object { $_.State -eq $State }).Count } else { 0 } }
+    foreach ($State in 'FAIL', 'WARN', 'PASS') { $N[$State] = if ($Live) { @($Rows | Where-Object { $_.State -eq $State }).Count } else { 0 } }
 
     $Name = if ($Mode -ne 'Pack') { '' } elseif ((Split-Path $Folder -Leaf) -eq 'Package') { Split-Path (Split-Path $Folder) -Leaf } else { Split-Path $Folder -Leaf }    # what to call it if the script could not be read
-    $UI.Window.Title = switch ($Mode) { 'Welcome' { 'MERO Deploy Studio' } 'Whole' { 'Folder check - MERO Deploy Studio' } default { "$(if ($Pack) { Get-PackageName } else { $Name }) - MERO Deploy Studio" } }
-    $UI.Title.Text   = switch ($Mode) { 'Welcome' { 'MERO Deploy Studio' } 'Whole' { 'Folder check' } default { if ($Pack) { "$("$($Pack.App)".TrimEnd(' -')) $($Pack.Version)".Trim() } else { $Name } } }
-    $UI.Path.Text    = switch ($Mode) { 'Welcome' { '' } 'Whole' { $Whole } default { $Folder } }
+    $UI.Window.Title = switch ($Mode) { 'Welcome' { 'MERO Deploy Studio' } 'Choose' { 'Scripts and Remediations - MERO Deploy Studio' } 'Task' { "$($Task.Name) - MERO Deploy Studio" } 'Whole' { 'Folder check - MERO Deploy Studio' } default { "$(if ($Pack) { Get-PackageName } else { $Name }) - MERO Deploy Studio" } }
+    $UI.Title.Text   = switch ($Mode) { 'Welcome' { 'MERO Deploy Studio' } 'Choose' { 'MERO Deploy Studio' } 'Task' { $Task.Name } 'Whole' { 'Folder check' } default { if ($Pack) { "$("$($Pack.App)".TrimEnd(' -')) $($Pack.Version)".Trim() } else { $Name } } }
+    $UI.Path.Text    = switch ($Mode) { 'Welcome' { '' } 'Choose' { '' } 'Task' { $Task.Folder } 'Whole' { $Whole } default { $Folder } }
     foreach ($One in $UI.Title, $UI.Path) { $One.ToolTip = if ($One.Text) { $One.Text } }
 
     # The route
-    $UI.Route.Visibility = if ($Mode -eq 'Whole') { 'Collapsed' } else { 'Visible' }
-    $UI.SubEdit.Text   = 'Settings and your own steps'
-    $UI.SubCheck.Text  = if ($Mode -ne 'Pack') { 'More than 50 kinds of problem' } elseif ($N.FAIL) { "$($N.FAIL) to fix$(if ($N.WARN) { ", $($N.WARN) to review" })" } elseif ($N.WARN) { "$($N.WARN) to review, $($N.PASS) passed" } else { "All $($N.PASS) passed" }
+    $UI.Route.Visibility = if ($Mode -in 'Whole', 'Choose') { 'Collapsed' } else { 'Visible' }
+    $UI.StopWrap.Visibility = if ($Mode -eq 'Task') { 'Collapsed' } else { 'Visible' }    # Intune takes scripts as they are, so there is nothing to wrap
+    $UI.Rail.Width     = New-Object Windows.GridLength $(if ($Mode -eq 'Task') { 6 } else { 8 }), 'Star'    # the line runs from the middle of the first stop to the middle of the last
+    $UI.WordEdit.Text  = if ($Mode -eq 'Task') { 'Build' } else { 'Edit script' }
+    $UI.WordCheck.Text = if ($Mode -eq 'Task') { 'Check scripts' } else { 'Check package' }
+    $UI.SubEdit.Text   = if ($Mode -ne 'Task') { 'Settings and your own steps' } elseif (-not $Task.Made) { 'Not made in Studio' } elseif ($Task.Items.Count) { "$(Get-Many $Task.Items.Count 'thing' 'things') on the list" } else { 'What should be true' }
+    $UI.SubCheck.Text  = if (-not $Live) { 'More than 50 kinds of problem' } elseif ($N.FAIL) { "$($N.FAIL) to fix$(if ($N.WARN) { ", $($N.WARN) to review" })" } elseif ($N.WARN) { "$($N.WARN) to review, $($N.PASS) passed" } else { "All $($N.PASS) passed" }
     $UI.SubTest.Text   = 'In a throwaway Windows'
     $UI.SubWrap.Text   = if (-not $Wrapped) { 'Makes the .intunewin file' } elseif ($Wrapped.Old) { 'Changed since you wrapped it' } else { "Made $($Wrapped.When)" }
-    $UI.SubIntune.Text = if ($Mode -eq 'Pack' -and $Intune.Count) { "$($Intune.Count) settings to copy" } else { 'The settings to copy' }
-    $Far = if ($Mode -ne 'Pack' -or -not $Pack -or $N.FAIL) { 0.0 } elseif ($Wrapped -and -not $Wrapped.Old) { 0.75 } else { 0.25 }    # how far along the line is orange: to Check, or to Wrap
+    $UI.SubIntune.Text = if ($Live -and $Intune.Count) { "$($Intune.Count) settings to copy" } else { 'The settings to copy' }
+    $Far = if ($Mode -eq 'Task') { if ($N.FAIL) { 0.0 } else { 1 / 3 } } elseif ($Mode -ne 'Pack' -or -not $Pack -or $N.FAIL) { 0.0 } elseif ($Wrapped -and -not $Wrapped.Old) { 0.75 } else { 0.25 }    # how far along the line is orange: to Check, or to Wrap
     if ($UI.Done.RenderTransform -isnot [Windows.Media.ScaleTransform]) { $UI.Done.RenderTransform = New-Object Windows.Media.ScaleTransform 0, 1 }
     if ($UI.Done.RenderTransform.ScaleX -ne $Far) { Move-Part $UI.Done.RenderTransform ([Windows.Media.ScaleTransform]::ScaleXProperty) $UI.Done.RenderTransform.ScaleX $Far 320 }
     foreach ($One in $Stops) {
         $Name = $One[0]
-        $On   = $Mode -eq 'Pack' -and $Stop -eq $Name
-        $Tone = if ($Mode -ne 'Pack') { } elseif ($Name -eq 'Check') { if ($N.FAIL) { 'E711', '#FF8A80' } elseif ($N.WARN) { 'E7BA', '#FFC83D' } else { 'E73E', '#5ED39B' } }
-                elseif ($Name -eq 'Wrap' -and $Wrapped) { if ($Wrapped.Old) { 'E7BA', '#FFC83D' } else { 'E73E', '#5ED39B' } }
+        $On   = $Live -and $Stop -eq $Name
+        $Tone = if (-not $Live) { } elseif ($Name -eq 'Check') { if ($N.FAIL) { 'E711', '#FF8A80' } elseif ($N.WARN) { 'E7BA', '#FFC83D' } else { 'E73E', '#5ED39B' } }
+                elseif ($Name -eq 'Wrap' -and $Wrapped -and $Mode -eq 'Pack') { if ($Wrapped.Old) { 'E7BA', '#FFC83D' } else { 'E73E', '#5ED39B' } }
         $Node = $UI["Node$Name"]
         $UI["Glyph$Name"].Text = [string][char][Convert]::ToInt32($(if ($Tone) { $Tone[0] } else { $One[2] }), 16)
         if ($Tone) {
@@ -3152,7 +4309,7 @@ function Show-View {    # draws what Studio knows now. It checks nothing
             $Node.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, $(if ($On) { 'ON' } else { 'RAIL' }))
             $UI["Glyph$Name"].Foreground = [Windows.Media.Brushes]::White
         }
-        $Mark = "$Folder $Tone"
+        $Mark = "$Folder $($Task.Folder) $Tone"
         if ($Tone -and $Marks[$Name] -ne $Mark) {    # a new result: the circle grows into place, and a tick is drawn from left to right
             $Size = New-Object Windows.Media.ScaleTransform 1, 1
             $Node.RenderTransformOrigin = New-Object Windows.Point 0.5, 0.5
@@ -3169,26 +4326,40 @@ function Show-View {    # draws what Studio knows now. It checks nothing
         $Marks[$Name] = if ($Tone) { $Mark }
         $Button = $UI["Stop$Name"]
         $Button.Tag = if ($On) { 'on' } else { '' }
-        $Button.IsEnabled = $Mode -eq 'Pack' -and ([bool]$Pack -or $Name -eq 'Check')
-        [Windows.Automation.AutomationProperties]::SetName($Button, "$($One[1]). $($UI["Sub$Name"].Text)$(if ($On) { ', open now' })")
+        $Button.IsEnabled = if ($Mode -eq 'Task') { $Name -ne 'Wrap' -and ($Name -ne 'Edit' -or $Task.Made) } else { $Mode -eq 'Pack' -and ([bool]$Pack -or $Name -eq 'Check') }
+        [Windows.Automation.AutomationProperties]::SetName($Button, "$($UI["Word$Name"].Text). $($UI["Sub$Name"].Text)$(if ($On) { ', open now' })")
     }
 
     # The page
     $Edit = $Mode -eq 'Pack' -and $Stop -eq 'Edit'
     $UI.Editor.Visibility = if ($Edit) { 'Visible' } else { 'Collapsed' }
     $UI.Body.Visibility   = if ($Edit) { 'Collapsed' } else { 'Visible' }
+    $Page = "$Mode $Stop $Folder $($Task.Folder)"
+    $Same = $Page -eq $LastPage
     if (-not $Edit) {
         $script:Ed = $null
-        $UI.Body.Content = ConvertTo-Panel $(switch ($(if ($Mode -eq 'Pack') { $Stop } else { $Mode })) { 'Welcome' { Get-WelcomeXaml } 'Whole' { Get-WholeXaml } 'Check' { Get-CheckXaml $N } 'Test' { -join (Get-TestXaml) } 'Wrap' { Get-WrapXaml } 'Intune' { Get-IntuneXaml } }) '36,24,26,26'
-        $UI.Body.ScrollToTop()
+        $UI.Body.Content = ConvertTo-Panel $(switch ($(if ($Mode -eq 'Pack') { $Stop } elseif ($Mode -eq 'Task') { "Task$Stop" } else { $Mode })) { 'Choose' { Get-ChooseXaml } 'TaskEdit' { Get-BuildXaml } 'TaskCheck' { Get-CheckXaml $N } 'TaskTest' { -join (Get-TaskTestXaml) } 'TaskIntune' { Get-IntuneXaml } 'Welcome' { Get-WelcomeXaml } 'Whole' { Get-WholeXaml } 'Check' { Get-CheckXaml $N } 'Test' { -join (Get-TestXaml) } 'Wrap' { Get-WrapXaml } 'Intune' { Get-IntuneXaml } }) '36,24,26,26'
+        if (-not ($Same -and $Mode -eq 'Task' -and $Stop -eq 'Edit')) { $UI.Body.ScrollToTop() }    # the list stays where it was after a change
     }
-    $Page = "$Mode $Stop $Folder"
-    if ($Page -ne $LastPage) { Move-Part $(if ($Edit) { $UI.Editor } else { $UI.Body }) ([Windows.UIElement]::OpacityProperty) 0.2 1.0 170 }
+    if (-not $Same) { Move-Part $(if ($Edit) { $UI.Editor } else { $UI.Body }) ([Windows.UIElement]::OpacityProperty) 0.2 1.0 170 }
     $script:LastPage = $Page
 
     # The bottom line
     $Ready = $Pack -and -not $Fails    # no wrapping while there is something to fix
     if     ($Mode -eq 'Welcome') { $script:Hint = "$About. Nothing is installed on this PC"; Set-Foot @() }
+    elseif ($Mode -eq 'Choose')  { $script:Hint = "$About. Nothing is installed on this PC"; Set-Foot @(, @('job:back', 'Back', 0xE72B)) -Quiet }
+    elseif ($Mode -eq 'Task') {
+        switch ($Stop) {
+            'Edit'   { $script:Hint = if ($Task.Items.Count) { 'Every change is saved, and the scripts are written again' } else { 'Nothing is written until there is something on the list' }
+                       Set-Foot @(@('job:open', 'Open the folder', 0xE8B7), @('job:write', 'Write the scripts again', 0xE72C, [bool]$Task.Items.Count), @('job:raw', 'Open raw .ps1', 0xE943, [bool]@(Get-TaskScript)), @('go:Check', 'Next: check', 0xE72A, [bool]$Task.Items.Count)) }
+            'Check'  { $script:Hint = $Line
+                       if ($Fails) { Set-Foot @(@('job:raw', 'Open raw .ps1', 0xE943, [bool]@(Get-TaskScript)), @('check', 'Check again', 0xE72C)) } else { Set-Foot @(@('job:raw', 'Open raw .ps1', 0xE943), @('check', 'Check again', 0xE72C), @('go:Test', 'Next: test in Sandbox', 0xE72A)) } }
+            'Test'   { $script:Hint = if ($Fails) { Get-StopText } else { 'Needs Windows Pro or Enterprise' }
+                       if ($Fails) { Set-Foot @(, @('go:Check', 'Look at the checks')) } else { Set-Foot @(@('go:Check', 'Back to the checks'), @('go:Intune', 'Next: add to Intune', 0xE72A)) -Quiet } }
+            'Intune' { $script:Hint = if ($Fails) { Get-StopText } elseif ($Task.Made -and $Task.Kind -ne 'Platform' -and $Task.DetectOnly) { 'Detect only, so it changes nothing' } else { 'Start with a small pilot group' }
+                       Set-Foot @(@('job:open', 'Open the folder', 0xE8B7), @('copyall', 'Copy all', 0xE8C8, [bool]$Intune.Count)) }
+        }
+    }
     elseif ($Mode -eq 'Whole')   { $script:Hint = "Checked at $CheckedAt"; Set-Foot @(@('more:save', 'Save this report', 0xE74E), @('check', 'Check again', 0xE72C)) }
     else {
         switch ($Stop) {
@@ -3214,11 +4385,11 @@ function Update-Window {    # checks again and draws the result
     [Windows.Input.Mouse]::OverrideCursor = [Windows.Input.Cursors]::Wait
     try {
         $script:Ed = $null
-        if ($Folder) { if ($Whole) { Test-AllPackage $Whole } else { Test-Package } }
+        if ($Task) { Test-Task } elseif ($Folder) { if ($WholeTask) { Test-AllTask $Whole } elseif ($Whole) { Test-AllPackage $Whole } else { Test-Package } }
         $script:CheckedAt = Get-Date -Format 'HH:mm:ss'
         $script:Line      = if ($Note) { $Note } elseif ($Fresh) { 'Your package has been made and checked' } else { "Checked at $CheckedAt" }
         $script:Fresh     = $false
-        $script:Wrapped   = if (-not $Whole) { Get-Wrapped }
+        $script:Wrapped   = if (-not $Whole -and -not $Task) { Get-Wrapped }
         Show-View
     }
     finally { [Windows.Input.Mouse]::OverrideCursor = $null }
@@ -3261,6 +4432,7 @@ function Set-Look($Name) {    # light or dark, and remember it
 $About = "Studio $(if ((Get-Content -LiteralPath $PSCommandPath -TotalCount 60) -join "`n" -match '(?m)^\s+Version:\s+([\d.]+)') { $Matches[1] })"
 $Stop  = 'Check'    # the stop that is open: Edit, Check, Test, Wrap or Intune
 $Marks = @{}        # the result each stop last showed, so only a new one moves
+$Choose = $false    # the page that asks which kind to make
 $LastPage = ''      # the page that was last drawn, so only a new one fades in
 $Hint  = ''         # what the bottom line goes back to after a job
 $Wrapped = $null
@@ -3299,7 +4471,7 @@ function Start-More($Item) {    # one of the tools under More
     Busy 'Working...' $Item[2]
 }
 
-function Start-Check { if ($UI.Root.IsHitTestVisible -and $Folder -and (Close-Editor)) { if (-not $Whole) { $script:Previous = @(Get-Problem) }; $script:Stop = 'Check'; Busy 'Checking...' { Update-Window } } }
+function Start-Check { if ($UI.Root.IsHitTestVisible -and ($Folder -or $Task) -and -not $Choose -and (Close-Editor)) { if (-not $Whole) { $script:Previous = @(Get-Problem) }; $script:Stop = 'Check'; Busy 'Checking...' { Update-Window } } }
 
 function Start-Wrap {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'IntuneWinAppUtil.exe')) -and
@@ -3321,12 +4493,17 @@ function Invoke-Press($Do, $Button) {    # every button in the page and along th
     switch -regex ($Do) {
         '^go:(\w+)$'    { Open-Stop $Matches[1]; break }
         '^edit:(\w+)$'  { $Name = $Matches[1]; Open-Stop 'Edit'; Show-Field $Name; break }
-        '^pack:(\d+)$'  { $script:Next = [int]$Matches[1]; Busy 'Opening...' { Set-PackageFolder $Found[$Next].Folder; $script:Stop = 'Check'; Update-Window }; break }
+        '^pack:(\d+)$'  { $script:Next = [int]$Matches[1]; Busy 'Opening...' { if ($Found[$Next].Task) { Open-Task $Found[$Next].Task; return }; Set-PackageFolder $Found[$Next].Folder; $script:Stop = 'Check'; Update-Window }; break }
         '^more:(\d+)$'  { Start-More $MoreItems[[int]$Matches[1]]; break }
         '^more:save$'   { Start-More @($MoreItems | Where-Object { $_[0] -like 'Save this report*' })[0]; break }
         '^copy:(\d+)$'  { $Item = $Intune[[int]$Matches[1]]; Copy-Text $Item.Value $Item.Name; break }
         '^copyall$'     { Copy-Text (Get-IntuneText) 'all the Intune settings'; break }
         '^sha$'         { $Hash = @($Rows | Where-Object { $_.Text -match '^SHA-256 [0-9a-f]{64}' })[0].Text; Copy-Text $Hash.Substring(8, 64) 'the SHA-256'; break }
+        '^job:(\w+)$'   { Invoke-Job $Matches[1]; break }
+        '^item:add:(\w+)$' { $script:Next = $Matches[1]; Busy 'Working...' { Show-Item $Next }; break }
+        '^item:edit:(\d+)$' { $script:Next = [int]$Matches[1]; Busy 'Working...' { Show-Item $Task.Items[$Next].Is $Next }; break }
+        '^item:drop:(\d+)$' { $script:Next = [int]$Matches[1]; Busy 'Saving...' { if (Test-Overwrite) { Set-TaskItem $Next $null; Update-Window } }; break }
+        '^tasktest$'    { Busy 'Opening...' { Start-TaskTest }; break }
         '^check$'       { Start-Check; break }
         '^new$'         {
             if (-not (Close-Editor)) { return }
@@ -3336,7 +4513,7 @@ function Invoke-Press($Do, $Button) {    # every button in the page and along th
         '^open$'        {
             if (-not (Close-Editor)) { return }
             Busy 'Opening...' {
-                $Pick = Select-Folder 'Pick a package folder, or a folder that holds several' $Folder
+                $Pick = Select-Folder 'Pick a package folder, a folder that holds several, or a folder of detection and remediation scripts' $Folder
                 if ($Pick) { Open-Folder $Pick }
             }
             break
@@ -3364,6 +4541,7 @@ function Invoke-Press($Do, $Button) {    # every button in the page and along th
 
 function Open-Folder($Pick) {    # one package, or a folder of them
     $All = @(Find-Package $Pick)
+    if (-not $All -and (Open-TaskFolder $Pick)) { return }    # detection and remediation scripts
     if ($All.Count -gt 1) { Open-Whole $Pick } else { Set-PackageFolder $(if ($All.Count -eq 1) { $All[0] } else { $Pick }); $script:Stop = 'Check'; Update-Window }
 }
 
